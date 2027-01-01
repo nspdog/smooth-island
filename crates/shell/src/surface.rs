@@ -11,7 +11,7 @@ use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
 use smooth_core::config::Edge;
 use smooth_core::date::Date;
-use smooth_core::start::{Target, Tile, Zone};
+use smooth_core::start::{Grid, Target, Tile, Zone};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
@@ -63,7 +63,8 @@ pub enum Place {
 }
 
 /// Leave four units around the icon for the folder's shadow.
-const DRAG_SIZE: f32 = views::start::ICON_SIZE + 8.0;
+const DRAG_SIZE: f32 = views::start::DRAG_SIZE;
+const DRAG_LIFT: f32 = views::start::ICON_LIFT;
 
 /// One small layer follows the pointer without repainting the grid. Losing capture drops it too.
 pub struct DragIcon {
@@ -79,7 +80,7 @@ impl DragIcon {
 
     pub fn move_to(&self, x: f32, y: f32, scale: f32) {
         let half = DRAG_SIZE / 2.0;
-        let _ = self.layer.visual.SetOffset(Vector3 { X: ((x - half) * scale).round(), Y: ((y - half - 10.0) * scale).round(), Z: 0.0 });
+        let _ = self.layer.visual.SetOffset(Vector3 { X: ((x - half) * scale).round(), Y: ((y - half - DRAG_LIFT) * scale).round(), Z: 0.0 });
     }
 }
 
@@ -96,6 +97,8 @@ struct Body {
     strips: BTreeMap<i32, Layer>,
     /// The tile and its label travel together in the scroller, also when a neighbour grows.
     pins: HashMap<Tile, (Layer, Rect, bool)>,
+    /// Pointer at release, in page coordinates. Consumed on the next paint only.
+    landing: Option<(Tile, f32, f32)>,
     pin_label: Option<Layer>,
     mask_pins: bool,
     corner: Option<Layer>,
@@ -154,6 +157,7 @@ impl Body {
             scroller,
             strips: BTreeMap::new(),
             pins: HashMap::new(),
+            landing: None,
             pin_label: None,
             mask_pins: false,
             corner: None,
@@ -288,6 +292,7 @@ impl Body {
     }
     fn moving_pins(&mut self, cx: &Cx, w: &What, repaint: bool, top: f32, end: f32) -> Result<()> {
         let kids = self.scroller.Children()?;
+        let landing = self.landing.take();
         let mut old = std::mem::take(&mut self.pins);
         let drag = cx.st.pin_drag.as_ref().filter(|d| d.folder.is_some() == matches!(w, What::StartFolder(_)));
         for i in 0..self.out.pin_cells.len() {
@@ -341,7 +346,18 @@ impl Body {
                     layer.visual.SetBrush(layer.brush())?;
                 }
             }
-            if (prev.x, prev.y) != (r.x, r.y) {
+            if let Some((_, x, y)) = landing.as_ref().filter(|(t, ..)| t == tile && fresh && !cx.motion.reduced) {
+                // The floating icon leaves at the pointer. Settle the tile from
+                // that same point even when the last drag rebuilt the scroller.
+                let factor = cx.st.cfg.bar.pin_size(tile).units() as f32 * 0.25;
+                let from_x = ((x - self.area.x) * cx.scale - r.w * 0.5).round();
+                let from_y = ((y - self.area.y + self.scroll) * cx.scale - r.h * 0.5).round();
+                layer.visual.SetCenterPoint(Vector3 { X: r.w * 0.5, Y: r.h * 0.5 - DRAG_LIFT * cx.scale, Z: 0.0 })?;
+                go(&layer.visual, h!("Offset.X"), Some(from_x), r.x, cx.motion.follow(), Duration::ZERO)?;
+                go(&layer.visual, h!("Offset.Y"), Some(from_y), r.y, cx.motion.follow(), Duration::ZERO)?;
+                scale(&layer.visual, Some(1.0 / factor), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                fade(&layer.visual, Some(0.85), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+            } else if (prev.x, prev.y) != (r.x, r.y) {
                 glide(&layer.visual, r.x, r.y, cx.motion.follow())?;
             }
             if resized {
@@ -378,7 +394,7 @@ impl Body {
             let l = cx.gfx.layer()?;
             l.paint(handle.w, handle.h, cx.scale, |p| {
                 p.mirror(self.rtl);
-                for (u, v) in [(12.0, 7.0), (12.0, 10.0), (12.0, 13.0), (9.0, 13.0), (6.0, 13.0), (9.0, 10.0)] {
+                for (u, v) in [(19.0, 12.0), (19.0, 15.0), (19.0, 18.0), (16.0, 18.0), (13.0, 18.0), (16.0, 15.0)] {
                     p.circle(u, v, 1.0, cx.st.pal.dim);
                 }
             })?;
@@ -408,6 +424,13 @@ impl Body {
     }
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
+    }
+    /// Accept a drag up to the sides of Start. A folder still needs its
+    /// original bounds so pulling an app out of it stays unambiguous.
+    fn pin_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let a = self.area;
+        let bounds = if self.out.pin_landing.is_some() { a.inset(-a.x, 0.0) } else { a };
+        bounds.contains(x, y).then(|| ((x - a.x).clamp(0.0, a.w.next_down().max(0.0)), y - a.y))
     }
     /// Put the mark on the edge where lines end, as far down as the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
@@ -648,6 +671,7 @@ impl Page {
                         b.pins = old.pins;
                         b.mask_pins = true;
                     }
+                    b.landing = old.landing;
                     b.scroll = if old.day == day { old.scroll.clamp(0.0, b.limit()) } else { 0.0 };
                     glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
                 }
@@ -1029,11 +1053,21 @@ impl Page {
         Ok(())
     }
 
-    pub fn drag_icon(&self, cx: &Cx, tile: &smooth_core::start::Tile) -> Result<DragIcon> {
+    pub fn land_pin(&mut self, tile: &Tile, x: f32, y: f32) {
+        if let Some(b) = self.body.as_mut().filter(|b| b.pin_point(x, y).is_some()) {
+            b.landing = Some((tile.clone(), x, y));
+        }
+    }
+
+    pub fn drag_icon(&self, cx: &Cx, tile: &Tile) -> Result<DragIcon> {
         let layer = cx.gfx.layer()?;
         layer.paint(DRAG_SIZE, DRAG_SIZE, cx.scale, |p| views::start::drag_icon(&Ui::new(p, cx.st, cx.ctx), tile))?;
         let centre = DRAG_SIZE * cx.scale / 2.0;
         layer.visual.SetCenterPoint(Vector3 { X: centre, Y: centre, Z: 0.0 })?;
+        let factor = cx.st.cfg.bar.pin_size(tile).units() as f32 * 0.25;
+        if factor > 1.0 {
+            scale(&layer.visual, Some(factor), 1.0, cx.motion.feedback(), Duration::ZERO)?;
+        }
         layer.visual.SetOpacity(0.85)?;
         self.above.Children()?.InsertAtTop(&layer.visual)?;
         Ok(DragIcon { host: self.above.clone(), layer })
@@ -1060,15 +1094,29 @@ impl Page {
     }
     /// Scrolling a drag ends at the extra row, not at the end of All apps.
     pub fn pin_scroll(&self, x: f32, y: f32) -> Option<f32> {
-        let b = self.body.as_ref().filter(|b| !b.out.pin_cells.is_empty() && b.area.contains(x, y))?;
+        let b = self.body.as_ref().filter(|b| !b.out.pin_cells.is_empty())?;
+        let (_, y) = b.pin_point(x, y)?;
         let end = b.out.pin_landing.map_or(b.total, |(_, end)| end.min(b.total));
-        pin_step(y - b.area.y, b.area.h, b.scroll, end)
+        pin_step(y, b.area.h, b.scroll, end)
     }
+    /// The first movement can be a whole row across, before the drag has
+    /// painted a frame. Use the same slots as the next frame straight away.
+    pub fn prepare_pin(&mut self, grid: &Grid, held: usize) {
+        let Some(b) = self.body.as_mut().filter(|b| b.out.pin_landing.is_some()) else { return };
+        b.out.pin_gap = Some(held);
+        b.out.pin_slots = views::start::pin_slots(grid, b.area.w, b.out.pin_side, held, false);
+        if b.rtl {
+            for (r, _, _) in &mut b.out.pin_slots {
+                *r = r.mirror(b.area.w);
+            }
+        }
+    }
+
     /// Grid position including the gutters, in the same coordinates as the painted cells.
     pub fn pin_cell(&self, x: f32, y: f32) -> Option<Zone> {
-        let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
-        let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
-        pin_zone(&b.out, b.area.w, b.rtl, x, y)
+        let b = self.body.as_ref()?;
+        let (x, y) = b.pin_point(x, y)?;
+        pin_zone(&b.out, b.area.w, b.rtl, x, y + b.scroll)
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -1323,8 +1371,8 @@ impl Surface {
         let at = Place::Body(index);
         let spot = self.page.place(at)?;
         let factor = (spot.h + 8.0) / body.out.pin_side;
-        let icon = views::start::tile_icon(spot, factor);
-        self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::FOLDER_RADIUS * factor * scale })
+        let icon = views::start::folder_tile_icon(spot, factor);
+        self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::folder_radius(icon.w) * scale })
     }
     pub fn unfold(&self, cx: &Cx, icon: Option<Shape>) -> Result<()> {
         if self.glass.leaving() {
@@ -1446,22 +1494,19 @@ fn pin_step(y: f32, height: f32, scroll: f32, end: f32) -> Option<f32> {
     (step != 0.0).then_some(step)
 }
 
-/// Rectangles are already mirrored by Ui; turn the pointer into a logical
-/// column only when it is over an empty slot.
+/// Ui mirrors both occupied cells and drop slots. Only the extra row
+/// needs its logical column calculated from the pointer.
 fn pin_zone(out: &Out, width: f32, rtl: bool, x: f32, y: f32) -> Option<Zone> {
     let cells = &out.pin_cells;
-    let first = cells.first()?;
-    let along = if rtl { width - x } else { x };
-    let column = ((along / out.pin_side).floor() as usize).min(((width / out.pin_side).round() as usize).saturating_sub(1));
     if out.pin_landing.is_some_and(|(top, bottom)| (top..bottom).contains(&y)) {
+        let along = if rtl { width - x } else { x };
+        let column = ((along / out.pin_side).floor() as usize).min(((width / out.pin_side).round() as usize).saturating_sub(1));
         return Some(Zone::Below(column));
     }
-    for &i in &out.pin_breaks {
-        let r = cells[i];
-        let leading_edge = if rtl { width - r.right() } else { r.x };
-        if (r.y..r.bottom()).contains(&y) && along < leading_edge + 0.24 * r.w {
-            return Some(Zone::Leading(i, column));
-        }
+    // At 150% and 175% a neighbouring slot can overlap the ghost. Let
+    // the pointer cross into it before reaching the last few pixels.
+    if let Some(&(_, row, col)) = out.pin_slots.iter().find(|(r, _, _)| r.contains(x, y)) {
+        return Some(Zone::Free(row, col));
     }
     if let Some((i, r)) = cells.iter().enumerate().find(|(_, r)| r.contains(x, y)) {
         if out.pin_gap == Some(i) {
@@ -1470,11 +1515,18 @@ fn pin_zone(out: &Out, width: f32, rtl: bool, x: f32, y: f32) -> Option<Zone> {
         let fraction = (x - r.x) / r.w;
         return Some(Zone::at(i, if rtl { 1.0 - fraction } else { fraction }, (y - r.y) / r.h));
     }
-    // A user can move the sole pin back into the empty first row.
-    if y < first.y {
-        return (y >= views::start::HEADER && out.pin_landing.is_some()).then_some(Zone::Between(0));
+    // A small ghost is centred next to a larger pin. The whole row height
+    // remains a valid drop at that column, including the space above and
+    // below the ghost that accepted the pointer before the preview.
+    if let Some(i) = out.pin_gap.filter(|&i| out.pin_landing.is_some() && i < cells.len()) {
+        let held = cells[i];
+        if (held.x..held.right()).contains(&x) && cells.iter().any(|r| (held.cy() - r.cy()).abs() < 1.0 && (r.y..r.bottom()).contains(&y)) {
+            return Some(Zone::Over(i));
+        }
     }
-    if !cells.iter().any(|r| r.bottom() > y) {
+    // Inside folders the contents are always packed, so dropping past
+    // the last item in a row still means insertion.
+    if out.pin_landing.is_some() || y < 0.0 || !cells.iter().any(|r| r.bottom() > y) {
         return None;
     }
     let edge = cells.iter().position(|r| r.y > y || (r.bottom() > y && if rtl { r.right() < x } else { r.x > x })).unwrap_or(cells.len());
@@ -1492,20 +1544,51 @@ fn hover_neighbors(a: Rect, r: Rect) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn start_drop_zones_cover_manual_rows_in_both_directions() {
-        let mut out = Out { pin_cells: vec![rect(200., 140., 150., 150.)], pin_side: 100., pin_landing: Some((290., 390.)), pin_breaks: vec![0], ..Default::default() };
+    fn start_drop_zones_cover_empty_and_partial_rows_in_both_directions() {
+        let mut out = Out {
+            pin_cells: vec![rect(200., 140., 150., 150.)],
+            pin_side: 100.,
+            pin_landing: Some((290., 390.)),
+            pin_slots: vec![(rect(200., 40., 100., 100.), 0, 8), (rect(100., 140., 100., 100.), 1, 4), (rect(350., 140., 100., 100.), 1, 14)],
+            ..Default::default()
+        };
         for rtl in [false, true] {
             let x = |p: f32| if rtl { 600. - p } else { p };
             let at = |a, b| pin_zone(&out, 600., rtl, x(a), b);
-            assert_eq!(at(250., 70.), Some(Zone::Between(0)));
-            assert_eq!(at(110., 180.), Some(Zone::Leading(0, 1)));
+            assert_eq!(at(250., 20.), None);
+            assert_eq!(at(250., 70.), Some(Zone::Free(0, 8)));
+            assert_eq!(at(110., 180.), Some(Zone::Free(1, 4)));
+            assert_eq!(at(210., 180.), Some(Zone::Between(0)));
             assert_eq!(at(270., 180.), Some(Zone::Over(0)));
-            assert_eq!(at(360., 180.), Some(Zone::Between(1)));
+            assert_eq!(at(340., 180.), Some(Zone::Between(1)));
+            assert_eq!(at(360., 180.), Some(Zone::Free(1, 14)));
             assert_eq!(at(510., 310.), Some(Zone::Below(5)));
             assert_eq!(at(510., 410.), None);
             out.pin_cells[0] = out.pin_cells[0].mirror(600.);
+            for (r, _, _) in &mut out.pin_slots {
+                *r = r.mirror(600.);
+            }
+        }
+        out.pin_landing = None;
+        out.pin_slots.clear();
+        assert_eq!(pin_zone(&out, 600., false, 360., 180.), Some(Zone::Between(1)));
+    }
+    #[test]
+    fn a_centred_preview_keeps_the_entire_slot_as_a_drop_target() {
+        let mut out = Out { pin_cells: vec![rect(0., 30., 168., 168.), rect(480., 66., 96., 96.)], pin_side: 96., pin_landing: Some((198., 294.)), pin_gap: Some(1), ..Default::default() };
+        for rtl in [false, true] {
+            let x = if rtl { 1. } else { 575. };
+            for y in [30., 48., 66., 120., 161., 182., 197.] {
+                assert_eq!(pin_zone(&out, 576., rtl, x, y), Some(Zone::Over(1)));
+            }
+            assert_eq!(pin_zone(&out, 576., rtl, x, 29.), None);
+            assert_eq!(pin_zone(&out, 576., rtl, x, 198.), Some(Zone::Below(5)));
+            for r in &mut out.pin_cells {
+                *r = r.mirror(576.);
+            }
         }
     }
+
     #[test]
     fn start_drag_reaches_the_last_row_and_stops() {
         let step = |y, scroll| pin_step(y, 400.0, scroll, 700.0);
@@ -1576,6 +1659,88 @@ mod tests {
                 assert_eq!(page.pin_cell(x, y), Some(Zone::Below(0)));
             } else {
                 assert_eq!(page.body.as_ref().unwrap().scroll, 0.0);
+            }
+        }
+
+        // A single short row must also accept a drop on its far edge.
+        // Hit-test before the drag's first repaint, during the preview,
+        // then after saving and reopening the layout.
+        use smooth_core::start::{Drag, Size};
+        let render = |page: &mut Page, st: &State| page.paint(&Cx { gfx: &gfx, st, motion: Motion::default(), ctx, scale: 1.25, lens: &lens }, &glass, &What::Start, at, false);
+        st.pin_drag = None;
+        st.taskbar_pins.truncate(3);
+        for size in Size::ALL {
+            st.cfg = Default::default();
+            st.cfg.bar.size_pin(tile.clone(), size);
+            render(&mut page, &st)?;
+            let body = page.body.as_ref().unwrap();
+            let (area, side) = (body.area, body.out.pin_side);
+            let y = area.y + views::start::HEADER + side / 2.0;
+            let width = (area.w / side).round() as usize * 4;
+            let far = width - size.units();
+            let targets = if size == Size::Normal { vec![far, 12, 0] } else { vec![far] };
+            for col in targets {
+                let mut pins = st.start_pins();
+                let mut d = Drag::new(&pins, None, &tile).unwrap();
+                let (_, grid) = views::start::layout(&st, None, area.w);
+                page.prepare_pin(&grid, d.from);
+                d.on_grid(&grid);
+                let source = page.body.as_ref().unwrap().out.pin_cells[d.from];
+                assert_eq!(page.pin_cell(area.x + source.cx(), y), Some(Zone::Over(d.from)));
+                let right = area.right() + area.x;
+                let x = if col == far {
+                    right - 1.0
+                } else if col == 0 {
+                    1.0
+                } else {
+                    area.x + (col as f32 * 0.25 + 0.5) * side
+                };
+                assert_eq!(page.pin_cell(-1.0, y), None);
+                assert_eq!(page.pin_cell(right, y), None);
+                if size == Size::Normal && col == far {
+                    // Pass the neighbour's trailing edge on the way across.
+                    d.aim(page.pin_cell(area.x + 1.94 * side, y), false);
+                    assert_eq!(d.target, Target::Insert);
+                    st.pin_drag = Some(d);
+                    render(&mut page, &st)?;
+                    d = st.pin_drag.take().unwrap();
+                }
+                if size != Size::Normal {
+                    // Enter the penultimate slot first. The last one must
+                    // accept the pointer even where it overlaps the ghost.
+                    d.aim(page.pin_cell(area.right() - 1.5 * side, y), false);
+                    assert_eq!(d.target, Target::Free(0, width - 8));
+                    st.pin_drag = Some(d);
+                    render(&mut page, &st)?;
+                    d = st.pin_drag.take().unwrap();
+                    assert_eq!(page.pin_cell(area.right() - 0.7 * side, y), Some(Zone::Free(0, far)));
+                }
+                let zone = page.pin_cell(x, y);
+                assert_eq!(zone, Some(Zone::Free(0, col)), "{size:?} at {col}");
+                d.aim(zone, false);
+                st.pin_drag = Some(d);
+                render(&mut page, &st)?;
+                let mut d = st.pin_drag.take().unwrap();
+                let preview = page.body.as_ref().unwrap().out.pin_cells.clone();
+                assert_eq!(page.pin_cell(x, y), Some(Zone::Over(d.gap)));
+                d.aim(page.pin_cell(x, y), false);
+                let edit = d.row_edit().unwrap();
+                d.finish(&mut pins, "Folder");
+                st.cfg.bar.replace_start_pins(pins);
+                st.cfg.bar.apply_row(edit);
+                st.cfg = smooth_core::config::Config::parse(&st.cfg.text().unwrap());
+                page.land_pin(&tile, x, y);
+                assert!(page.body.as_ref().unwrap().landing.is_some());
+                render(&mut page, &st)?;
+                assert!(page.body.as_ref().unwrap().landing.is_none());
+                assert_eq!(preview, page.body.as_ref().unwrap().out.pin_cells);
+                let (tiles, placed) = views::start::layout(&st, None, area.w);
+                let position = |name| placed.cells[tiles.iter().position(|t| t == &name).unwrap()];
+                assert_eq!(position(tile.clone()), (col, 0, size.units()));
+                if size == Size::Normal {
+                    assert_eq!(position(Tile::App("Pin 1".into())), (4, 0, 4));
+                    assert_eq!(position(Tile::App("Pin 2".into())), (8, 0, 4));
+                }
             }
         }
         Ok(())

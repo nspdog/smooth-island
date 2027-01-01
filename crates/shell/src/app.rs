@@ -2386,7 +2386,8 @@ impl App {
         let mut large = st.cfg.bar.start_large.clone();
         let mut medium = st.cfg.bar.start_medium.clone();
         let mut rows = st.cfg.bar.start_rows.clone();
-        for tile in large.iter_mut().chain(&mut medium).chain(rows.iter_mut().map(|r| &mut r.tile)) {
+        let mut slots = st.cfg.bar.start_slots.clone();
+        for tile in large.iter_mut().chain(&mut medium).chain(rows.iter_mut().map(|r| &mut r.tile)).chain(slots.iter_mut().map(|s| &mut s.tile)) {
             if let smooth_core::start::Tile::App(id) = tile {
                 *id = smooth_core::tasks::mend_pin(id, &st.shortcuts, &apps, &shared);
             }
@@ -2397,7 +2398,7 @@ impl App {
         st.taskbar_pins = mend(&st.taskbar_pins);
         self.set(|c| {
             (c.bar.pins, c.bar.start_pins, c.bar.start_large) = (bar, start, large);
-            (c.bar.start_medium, c.bar.start_rows) = (medium, rows);
+            (c.bar.start_medium, c.bar.start_rows, c.bar.start_slots) = (medium, rows, slots);
         });
     }
 

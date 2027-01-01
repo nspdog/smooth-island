@@ -238,8 +238,30 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-free-before" | "start-free-drag" | "start-free" => {
+            use smooth_core::start::{Drag, Grid, Size, StartPins, Tile, Zone};
+            let mut pins = StartPins::from_bar(&st.taskbar_pins[..3]);
+            st.cfg.search.start_size = StartSize::Normal;
+            st.cfg.search.recent = false;
+            if name != "start-free-before" {
+                let mut d = Drag::new(&pins, None, &Tile::App(st.taskbar_pins[0].clone()))?;
+                d.on_grid(&Grid::pack(6, [(Size::Normal, None); 3]));
+                d.aim(Some(Zone::Free(0, 20)), false);
+                if name == "start-free-drag" {
+                    st.pin_drag = Some(d);
+                } else {
+                    let change = d.row_edit()?;
+                    d.finish(&mut pins, tr("New folder"));
+                    st.cfg.bar.replace_start_pins(pins.clone());
+                    st.cfg.bar.apply_row(change);
+                }
+            }
+            st.cfg.bar.start_pins = Some(pins);
+            What::Start
+        }
         "start-tiles" => {
-            use smooth_core::start::Tile;
+            use smooth_core::start::{StartPins, Tile};
+            st.cfg.bar.start_pins = Some(StartPins::from_bar(&st.taskbar_pins[..4]));
             st.cfg.bar.start_medium = vec![Tile::App(st.taskbar_pins[1].clone())];
             st.cfg.bar.start_large = vec![Tile::App(st.taskbar_pins[2].clone())];
             What::Start
@@ -280,12 +302,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.open_folders.insert("Accessories".into());
             What::Start
         }
-        "start-folders" | "start-folder" | "start-rename" => {
+        "start-folders" | "start-folder" | "start-folder-pair" | "start-rename" => {
             use smooth_core::start::Tile;
             let mut pins = st.start_pins();
             let app = |i: usize| Tile::App(st.taskbar_pins[i].clone());
             pins.group(&app(2), &app(1), tr("Apps"));
-            pins.group(&app(3), &Tile::Folder(1), tr("Apps"));
+            if name != "start-folder-pair" {
+                pins.group(&app(3), &Tile::Folder(1), tr("Apps"));
+            }
             st.cfg.bar.start_pins = Some(pins);
             if name != "start-folders" {
                 st.start_folder = Some(1);
@@ -892,6 +916,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
                             if let Some(&r) = ui.out.pin_cells.get(d.position(i)) {
                                 views::start::paint_tile(&ui, r, tile, d.preview(i));
                             }
+                        }
+                    }
+                    // The compositor normally supplies this layer at the pointer.
+                    // Render a free drop with the pointer centred over its slot.
+                    if matches!(d.target, smooth_core::start::Target::Free(..)) {
+                        if let Some(&slot) = ui.out.pin_cells.get(d.gap) {
+                            use views::start::{drag_icon, DRAG_SIZE, ICON_LIFT};
+                            ui.p.inner(slot.center(DRAG_SIZE, DRAG_SIZE).offset(0.0, -ICON_LIFT), |p| drag_icon(&Ui::new(p, st, ctx), &d.tiles[d.from]));
                         }
                     }
                 }

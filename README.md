@@ -8,7 +8,7 @@
 This is an independent fork based on the original project's rendering and motion system.
 
 - **Top island.** Press <kbd>Alt</kbd> + <kbd>Space</kbd> to open Home directly. Press again to close it. Swipe a notification up or to either side to dismiss it.
-- **Start.** Press <kbd>Win</kbd> for the centered launcher. Drop a pin on another icon to make a folder, between icons to reorder, or below the last row to add a row. Drag a corner or right-click to choose 100%, 150% or 175%.
+- **Start.** Press <kbd>Win</kbd> for the centered launcher. Drop a pin in any empty slot, including the far end of the first row. Gaps stay where you left them. Drop onto an icon to create a folder, between icons to reorder, or below the last row to add a row. Drag a corner or right-click to choose 100%, 150% or 175%.
 - **Dock.** Drag or scroll the divider beside Start to resize just the dock from 70% to 150%. With space reserved, new windows use the updated work area.
 - **Chrome.** Drop a detached tab or an HTTP(S) link onto the dock to pin the site and open it in a separate Chrome window.
 - **AI limits.** Open a draft in the desktop app and follow active and recent local chats. Confirm sending in the app.

@@ -384,10 +384,14 @@ Only after release or the last wheel step is the final depth reserved with Explo
 
 Win and the Start button use a larger centred panel. The field stays in place during search.
 `core/start.rs` packs the grid in quarter-cell units. Tiles use four, six or seven units per side. The same geometry
-drives painting, hit testing, drag targets and scrolling. A manual row starts at the tile and column saved in
-`bar.start_rows`. Extra rows push the app list down within the scrollable body. The fixed search field and footer stay put.
+drives painting, hit testing, drag targets and scrolling. The default pitch is 96 DIPs. Pins of different sizes
+share a vertical centre within each row. Dropping into a vacant slot preserves the other pins and the gaps
+between them. `bar.start_slots` records the row and quarter-cell column for each placed tile, including row zero.
+Layouts saved with `bar.start_rows` remain readable. Narrower screens reflow pins without rewriting their positions.
+Extra rows push the app list down within the scrollable body. The fixed search field and footer stay put.
 Drop on the icon to group or in the gutter to reorder. A brief pause previews the folder. Its sheet opens from the icon
-and scrolls independently once the contents exceed the visible space. A pin keeps its size when moved into a folder.
+and fits its contents up to four columns and three visible rows. Larger folders scroll independently.
+A pin keeps its size when moved into a folder.
 The lower outer corner and context menu share the same size choices. Earlier `bar.start_large` entries now use 175%.
 
 ## Rows

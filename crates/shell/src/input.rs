@@ -249,7 +249,17 @@ impl App {
                     self.feel(n, slot, place, None);
                     let icon = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.drag_icon(cx, &pin)).and_then(Result::ok);
                     self.point(n, None);
-                    self.st.pin_drag = Drag::new(&self.st.start_pins(), self.st.start_folder, &pin);
+                    let mut drag = Drag::new(&self.st.start_pins(), self.st.start_folder, &pin);
+                    if let Some(d) = drag.as_mut().filter(|d| d.folder.is_none()) {
+                        self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+                            if let Some((area, _)) = s.page.out.body {
+                                let (_, grid) = crate::views::start::layout(cx.st, None, area.w);
+                                d.on_grid(&grid);
+                                s.page.prepare_pin(&grid, d.from);
+                            }
+                        });
+                    }
+                    self.st.pin_drag = drag;
                     self.grab = Grab::Start { win: h, slot, icon, resize: None };
                     self.dirty |= topic::SEARCH;
                     self.drag_pin(n, x, y);
@@ -957,7 +967,7 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
-            Grab::Start { win, .. } => {
+            Grab::Start { win, slot, .. } => {
                 self.cancel(Tick::StartGroup);
                 self.cancel(Tick::StartScroll);
                 self.dirty |= topic::SEARCH;
@@ -970,6 +980,7 @@ impl App {
                 if let Some(d) = self.st.pin_drag.take().filter(|d| win == h && button == Button::Left && d.folder == self.st.start_folder && self.panel() == Some(&What::Start)) {
                     let mut pins = self.st.start_pins();
                     let row = d.row_edit().filter(|_| pins.tiles(None).as_ref() == Some(&d.tiles));
+                    self.screens[n].with(&self.st, self.motion, slot, |_, s| s.page.land_pin(&d.tiles[d.from], x - s.rect.x, y - s.rect.y));
                     if d.finish(&mut pins, tr("New folder")) || row.is_some() {
                         self.commit_pins(pins, row);
                     }
@@ -1725,21 +1736,24 @@ impl App {
             _ => grid.vertical(i, k == VK_DOWN),
         };
         let mut pins = self.st.start_pins();
-        let mut row = None;
-        let mut offset = by;
         if folder.is_none() {
-            // Moving down from the last line creates a row, just like
-            // dragging into the landing strip. Ctrl+Up takes it back.
-            let (x, y, _) = grid.cells[i];
-            if k == VK_DOWN && by == 0 && (y == 0 || grid.cells.iter().filter(|c| c.1 == y).count() > 1) {
-                offset = (tiles.len() - i - 1) as isize;
-                row = Some(smooth_core::start::RowEdit { tile: tile.clone(), column: Some(x / 4), replaces: None });
-            } else if grid.breaks.contains(&i) && (k == VK_UP || by != 0 && i.saturating_add_signed(by).min(tiles.len() - 1) != i) {
-                row = Some(smooth_core::start::RowEdit { tile: tile.clone(), column: None, replaces: None });
+            let (dx, dy) = match k {
+                VK_LEFT => (-1, 0),
+                VK_RIGHT => (1, 0),
+                VK_UP => (0, -1),
+                _ => (0, 1),
+            };
+            let Some(mut drag) = Drag::new(&pins, None, &tile) else { return false };
+            drag.on_grid(&grid);
+            let edge = i.saturating_add_signed(by).min(tiles.len() - 1) + usize::from(by > 0);
+            let target = grid.step(i, dx, dy).or_else(|| (by != 0 && i.saturating_add_signed(by).min(tiles.len() - 1) != i).then_some(smooth_core::start::Zone::Between(edge)));
+            drag.aim(target, false);
+            let row = drag.row_edit();
+            if drag.finish(&mut pins, tr("New folder")) || row.is_some() {
+                self.commit_pins(pins, row);
             }
-        }
-        if pins.shift(folder, &tile, offset) || row.is_some() {
-            self.commit_pins(pins, row);
+        } else if pins.shift(folder, &tile, by) {
+            self.commit_pins(pins, None);
         }
         // The pins come first in the list, so the focus goes with it.
         let at = self.st.start_pins().tiles(folder).and_then(|t| t.iter().position(|t| *t == tile));

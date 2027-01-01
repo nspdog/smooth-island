@@ -63,13 +63,20 @@ pub struct RowStart {
     pub column: usize,
 }
 
-/// Handing the start of an existing row to another tile must not produce
-/// two breaks. Apply the same edit to the preview and the configuration.
-#[derive(Clone, Debug)]
-pub struct RowEdit {
+/// A pin explicitly placed within a row. Counting rows, rather than storing
+/// pixel offsets, lets the line above grow or shrink with its contents.
+/// Columns share the quarter-cell units used by Size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slot {
     pub tile: Tile,
-    pub column: Option<usize>,
-    pub replaces: Option<Tile>,
+    pub row: usize,
+    pub column: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum RowEdit {
+    Break(Tile, Option<usize>),
+    Slots(Vec<Slot>),
 }
 
 #[derive(Default, Debug)]
@@ -77,30 +84,85 @@ pub struct Grid {
     pub cells: Vec<(usize, usize, usize)>,
     pub height: usize,
     pub breaks: Vec<usize>,
+    /// Top of each row, including intentionally empty ones.
+    pub tops: Vec<usize>,
+    pub anchored: bool,
+    width: usize,
 }
 
 impl Grid {
-    /// Each line is as high as its tallest tile. A manual break also works
-    /// with a single pin, leaving one empty row to drag the tile back into.
     pub fn pack(cols: usize, pins: impl IntoIterator<Item = (Size, Option<usize>)>) -> Self {
+        Self::arrange(cols, pins.into_iter().map(|(size, column)| (size, column, None)))
+    }
+
+    /// The order of the pins is the reading order. Explicit slots keep their
+    /// horizontal gaps when possible. A temporarily narrower window or larger
+    /// neighbour shifts conflicting cells without changing the saved layout.
+    pub fn arrange<'a>(cols: usize, pins: impl IntoIterator<Item = (Size, Option<usize>, Option<&'a Slot>)>) -> Self {
         let width = cols.max(1) * 4;
-        let mut grid = Self::default();
-        let (mut x, mut y) = (0, 0);
-        for (size, column) in pins {
+        let mut grid = Self { width, tops: vec![0], ..Self::default() };
+        let mut x = 0;
+        for (size, column, slot) in pins {
             let span = size.units().min(width);
-            if let Some(col) = column {
+            let current = grid.tops.len() - 1;
+            let (row, desired) = if let Some(slot) = slot {
+                grid.anchored = true;
+                // Do not allocate an unbounded scroll area for a corrupt row.
+                (slot.row.min(grid.cells.len() + 32), slot.column)
+            } else if let Some(col) = column {
+                (current + 1, col.saturating_mul(4))
+            } else {
+                (current, 0)
+            };
+            if row > current {
                 grid.breaks.push(grid.cells.len());
-                y = grid.height.max(4);
-                x = col.saturating_mul(4).min(width - span);
+                for _ in current..row {
+                    grid.tops.push(grid.height.max(grid.tops.last().unwrap() + 4));
+                }
+                x = 0;
             } else if x + span > width {
                 x = 0;
-                y = grid.height;
+                grid.tops.push(grid.height);
             }
+            x = x.max(desired.min(width - span));
+            let y = *grid.tops.last().unwrap();
             grid.cells.push((x, y, span));
             grid.height = grid.height.max(y + span);
             x += span;
         }
         grid
+    }
+
+    pub fn positions(&self, tiles: &[Tile]) -> Vec<Slot> {
+        tiles
+            .iter()
+            .zip(&self.cells)
+            .map(|(tile, &(column, y, _))| {
+                let row = self.tops.partition_point(|&top| top < y);
+                Slot { tile: tile.clone(), row, column }
+            })
+            .collect()
+    }
+
+    /// First try the adjacent free cell, even when no neighbour is pinned.
+    /// If blocked, keyboard reordering falls back to the existing reading order.
+    pub fn step(&self, from: usize, dx: isize, dy: isize) -> Option<Zone> {
+        let &(x, y, span) = self.cells.get(from)?;
+        let here = self.tops.partition_point(|&top| top < y);
+        let row = here.checked_add_signed(dy)?;
+        let col = x.saturating_add_signed(4 * dx).min(self.width - span);
+        if (row, col) == (here, x) {
+            return None;
+        }
+        if let Some(&top) = self.tops.get(row) {
+            if self.cells.iter().enumerate().any(|(i, &(left, line, side))| i != from && line == top && left < col + span && left + side > col) {
+                return None;
+            }
+        } else if here > 0 && self.cells.iter().filter(|c| c.1 == y).count() == 1 {
+            // Do not keep inserting empty rows below the last lone pin.
+            return None;
+        }
+        Some(Zone::Free(row, col))
     }
 
     /// Ctrl+Up/Down goes to the closest column of the preceding or following row.
@@ -132,7 +194,7 @@ pub fn resized(original: Size, current: Size, dx: f32, dy: f32) -> Size {
 pub enum Zone {
     Between(usize),
     Below(usize),
-    Leading(usize, usize),
+    Free(usize, usize),
     Over(usize),
 }
 
@@ -155,7 +217,7 @@ pub enum Target {
     Cancel,
     Insert,
     NewRow(usize),
-    Leading(usize, usize),
+    Free(usize, usize),
     Wait(usize),
     Group(usize),
     Out,
@@ -170,13 +232,24 @@ pub struct Drag {
     /// Keep the gap's row still while hovering over another app, just as
     /// the slot is kept still until an insertion or a cancellation.
     gap_target: Target,
+    /// Snapshot before any insertion previews. Crossing a neighbour on the
+    /// way to an empty slot must not turn its temporary slide into a move.
+    home: Vec<Slot>,
+    anchored: bool,
 }
 
 impl Drag {
     pub fn new(pins: &StartPins, folder: Option<u32>, pin: &Tile) -> Option<Self> {
         let tiles = pins.tiles(folder)?;
         let from = tiles.iter().position(|t| t == pin)?;
-        Some(Self { folder, tiles, from, gap: from, target: Target::Cancel, gap_target: Target::Cancel })
+        Some(Self { folder, tiles, from, gap: from, target: Target::Cancel, gap_target: Target::Cancel, home: vec![], anchored: false })
+    }
+
+    pub fn on_grid(&mut self, grid: &Grid) {
+        if self.folder.is_none() && grid.cells.len() == self.tiles.len() {
+            self.home = grid.positions(&self.tiles);
+            self.anchored = grid.anchored || !grid.breaks.is_empty();
+        }
     }
 
     /// The held tile leaves a hole. All intervening tiles move one place towards its old position.
@@ -210,20 +283,13 @@ impl Drag {
                 return;
             }
             Some(Zone::Below(_)) => self.tiles.len() - 1,
-            Some(Zone::Leading(slot, column)) if self.folder.is_none() && slot < self.tiles.len() => {
-                if slot == self.gap {
-                    // After reflow, the gap owns the marker that used to be
-                    // attached to the pin immediately following it.
-                    let previous = if let Target::Leading(i, _) = self.gap_target { i } else { self.from };
-                    self.target = Target::Leading(previous, column);
-                } else {
-                    let pos = slot - usize::from(slot > self.gap);
-                    self.gap = pos;
-                    self.target = Target::Leading(pos + usize::from(pos >= self.from), column);
-                }
+            Some(Zone::Free(row, column)) if !self.home.is_empty() => {
+                self.gap = self.home.iter().enumerate().filter(|(i, s)| *i != self.from && (s.row, s.column) < (row, column)).count();
+                self.target = Target::Free(row, column);
                 return;
             }
-            Some(Zone::Between(edge) | Zone::Leading(edge, _)) => edge - usize::from(edge > self.gap),
+            Some(Zone::Free(..)) => return,
+            Some(Zone::Between(edge)) => edge - usize::from(edge > self.gap),
             Some(Zone::Over(slot)) if slot == self.gap => {
                 self.target = self.gap_target;
                 return;
@@ -242,23 +308,45 @@ impl Drag {
         self.target = Target::Insert;
     }
 
-    /// How to treat the dragged pin's manual row in both preview and commit.
-    /// No edit on cancellation, when grouping, or inside a folder.
+    /// A folder takes the destination's position even when the previous
+    /// arrangement was automatic. Its source alone leaves a hole.
     pub fn row_edit(&self) -> Option<RowEdit> {
-        (self.target == self.gap_target).then(|| self.preview_row()).flatten()
+        if matches!(self.target, Target::Wait(_) | Target::Group(_)) {
+            if self.home.is_empty() {
+                return None;
+            }
+            let mut slots = self.home.clone();
+            slots.remove(self.from);
+            return Some(RowEdit::Slots(slots));
+        }
+        self.preview_row()
     }
 
     pub fn preview_row(&self) -> Option<RowEdit> {
         if self.folder.is_some() {
             return None;
         }
-        let (column, replaces) = match self.gap_target {
-            Target::NewRow(col) => (Some(col), None),
-            Target::Leading(i, col) => (Some(col), (i != self.from).then(|| self.tiles[i].clone())),
-            Target::Insert => (None, None),
+        let tile = &self.tiles[self.from];
+        let (row, column) = match self.gap_target {
+            Target::Free(row, col) => (row, col),
+            Target::NewRow(col) => {
+                let Some(last) = self.home.last() else { return Some(RowEdit::Break(tile.clone(), Some(col))) };
+                (last.row + 1, col.saturating_mul(4))
+            }
+            Target::Insert if self.anchored => {
+                let mut slots = self.home.clone();
+                for (i, tile) in self.tiles.iter().enumerate() {
+                    slots[self.position(i)].tile.clone_from(tile);
+                }
+                return Some(RowEdit::Slots(slots));
+            }
+            Target::Insert => return Some(RowEdit::Break(tile.clone(), None)),
             _ => return None,
         };
-        Some(RowEdit { tile: self.tiles[self.from].clone(), column, replaces })
+        let mut slots = self.home.clone();
+        let held = slots.remove(self.from);
+        slots.insert(self.gap, Slot { row, column, ..held });
+        Some(RowEdit::Slots(slots))
     }
 
     pub fn preview(&self, i: usize) -> Option<&str> {
@@ -288,7 +376,7 @@ impl Drag {
             // The timer only delays the animated preview on the way across
             // the grid. A drop in the icon's centre always groups.
             Target::Wait(i) | Target::Group(i) => pins.group(&self.tiles[self.from], &self.tiles[i], name),
-            Target::Insert | Target::NewRow(_) | Target::Leading(..) => pins.shift(self.folder, &self.tiles[self.from], self.gap as isize - self.from as isize),
+            Target::Insert | Target::NewRow(_) | Target::Free(..) => pins.shift(self.folder, &self.tiles[self.from], self.gap as isize - self.from as isize),
         }
     }
 }
@@ -511,6 +599,79 @@ mod tests {
     }
 
     #[test]
+    fn a_free_drop_survives_edges_grouping_and_reopen() {
+        let mut cfg = Config::parse("[bar]\nstart_pins=['a','b','c']");
+        let drag = |cfg: &mut Config, name: &str, path: &[Zone]| {
+            let mut pins = cfg.bar.start_pins.clone().unwrap();
+            let tiles = pins.tiles(None).unwrap();
+            let grid = Grid::arrange(6, tiles.iter().map(|t| (Size::Normal, None, cfg.bar.start_slots.iter().find(|s| s.tile == *t))));
+            let mut drag = Drag::new(&pins, None, &app(name)).unwrap();
+            drag.on_grid(&grid);
+            for &zone in path {
+                drag.aim(Some(zone), false);
+            }
+            let edit = drag.row_edit().unwrap();
+            drag.finish(&mut pins, "Folder");
+            cfg.bar.replace_start_pins(pins);
+            cfg.bar.apply_row(edit);
+            *cfg = Config::parse(&cfg.text().unwrap());
+        };
+        use Zone::*;
+        let positions = |cfg: &Config| cfg.bar.start_slots.iter().map(|s| (s.tile.clone(), s.row, s.column)).collect::<Vec<_>>();
+        drag(&mut cfg, "a", &[Between(2), Over(2), Between(3), Free(0, 20), Over(2)]);
+        assert_eq!(positions(&cfg), [(app("b"), 0, 4), (app("c"), 0, 8), (app("a"), 0, 20)]);
+        drag(&mut cfg, "a", &[Free(0, 12)]);
+        assert_eq!(positions(&cfg), [(app("b"), 0, 4), (app("c"), 0, 8), (app("a"), 0, 12)]);
+        drag(&mut cfg, "a", &[Over(1)]);
+        assert_eq!(positions(&cfg), [(app("b"), 0, 4), (Tile::Folder(1), 0, 8)]);
+        let mut pins = cfg.bar.start_pins.clone().unwrap();
+        pins.move_out(1, "a");
+        cfg.bar.replace_start_pins(pins);
+        cfg.repair();
+        assert_eq!(positions(&cfg), [(app("b"), 0, 4), (app("c"), 0, 8)]);
+        drag(&mut cfg, "a", &[Free(0, 0)]);
+        assert_eq!(positions(&cfg), [(app("a"), 0, 0), (app("b"), 0, 4), (app("c"), 0, 8)]);
+    }
+
+    #[test]
+    fn keyboard_and_mouse_can_choose_the_same_open_slots() {
+        let a = Slot { tile: app("a"), row: 0, column: 8 };
+        let b = Slot { tile: app("b"), row: 1, column: 20 };
+        let grid = Grid::arrange(6, [(Size::Normal, None, Some(&a)), (Size::Large, None, Some(&b))]);
+        assert_eq!(grid.step(0, -1, 0), Some(Zone::Free(0, 4)));
+        assert_eq!(grid.step(0, 1, 0), Some(Zone::Free(0, 12)));
+        assert_eq!(grid.step(0, 0, 1), Some(Zone::Free(1, 8)));
+        assert_eq!(grid.step(1, 0, -1), Some(Zone::Free(0, 17)));
+        assert_eq!(grid.step(1, 0, 1), None);
+        let occupied = Grid::pack(6, [(Size::Normal, None); 3]);
+        assert_eq!(occupied.step(1, 1, 0), None);
+        assert_eq!(occupied.step(2, 1, 0), Some(Zone::Free(0, 12)));
+    }
+
+    #[test]
+    fn right_anchored_pins_recover_after_a_narrower_panel_or_larger_neighbour() {
+        let slots = [Slot { tile: app("a"), row: 0, column: 4 }, Slot { tile: app("b"), row: 0, column: 8 }, Slot { tile: app("c"), row: 0, column: 20 }];
+        let layout = |n, first, last| Grid::arrange(n, [first, Size::Normal, last].into_iter().zip(&slots).map(|(size, s)| (size, None, Some(s))));
+        for cols in 2..=8 {
+            for a in Size::ALL {
+                for c in Size::ALL {
+                    let grid = layout(cols, a, c);
+                    let mut occupied = HashSet::new();
+                    for (x, y, span) in grid.cells {
+                        for i in x..x + span {
+                            for j in y..y + span {
+                                assert!(i < cols * 4 && j < grid.height && occupied.insert((i, j)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(layout(6, Size::Normal, Size::Normal).cells, [(4, 0, 4), (8, 0, 4), (20, 0, 4)]);
+        assert_eq!(layout(6, Size::Medium, Size::Large).cells, [(4, 0, 6), (10, 0, 4), (17, 0, 7)]);
+    }
+
+    #[test]
     fn moving_between_rows_does_not_arm_a_folder() {
         let mut p = pins();
         let mut d = Drag::new(&p, None, &app("a")).unwrap();
@@ -685,10 +846,10 @@ mod tests {
         d.aim(Some(Zone::Below(3)), false);
         d.aim(Some(Zone::Over(0)), false);
         d.arm();
-        assert_eq!(d.preview_row().unwrap().column, Some(3));
+        assert!(matches!(d.preview_row(), Some(RowEdit::Break(_, Some(3)))));
         assert!(d.row_edit().is_none());
         d.aim(Some(Zone::Over(2)), false);
-        assert_eq!(d.row_edit().unwrap().column, Some(3));
+        assert!(matches!(d.row_edit(), Some(RowEdit::Break(_, Some(3)))));
         d.aim(None, false);
         assert!(d.row_edit().is_none() && d.preview_row().is_none());
     }

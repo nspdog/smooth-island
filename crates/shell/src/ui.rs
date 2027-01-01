@@ -235,7 +235,8 @@ pub struct Out {
     /// Base cell side and y interval of the optional next row, in body units.
     pub pin_side: f32,
     pub pin_landing: Option<(f32, f32)>,
-    pub pin_breaks: Vec<usize>,
+    /// Empty landing areas, row ordinal and quarter-column from the leading edge.
+    pub pin_slots: Vec<(Rect, usize, usize)>,
     pub pin_gap: Option<usize>,
     /// Where the scrolled part goes and how tall it is.
     pub body: Option<(Rect, f32)>,
@@ -266,6 +267,7 @@ impl Out {
         self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
+        self.pin_slots.iter_mut().for_each(|s| flip(&mut s.0));
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));

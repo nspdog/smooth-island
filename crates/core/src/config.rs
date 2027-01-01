@@ -555,6 +555,9 @@ pub struct Bar {
     pub start_large: Vec<StartTile>,
     pub start_medium: Vec<StartTile>,
     pub start_rows: Vec<RowStart>,
+    /// Coordinates for hand-placed pins. Older configs only mark row starts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_slots: Vec<crate::start::Slot>,
     /// Persistent notification icon identities, in the order they were pinned: `guid:…`, or what `tray_key` says.
     pub tray_pins: Vec<String>,
     /// The others the way somebody has put them. New ones come last.
@@ -606,16 +609,17 @@ impl Bar {
     pub fn replace_start_pins(&mut self, pins: StartPins) {
         if let Some(old) = &self.start_pins {
             let tiles = pins.tiles(None).unwrap_or_default();
-            for row in &mut self.start_rows {
-                if tiles.contains(&row.tile) {
+
+            for target in self.start_rows.iter_mut().map(|r| &mut r.tile).chain(self.start_slots.iter_mut().map(|s| &mut s.tile)) {
+                if tiles.contains(target) {
                     continue;
                 }
-                let replacement = match &row.tile {
+                let replacement = match &*target {
                     StartTile::App(app) => pins.folders().find(|f| f.apps.first() == Some(app) && old.folder(f.id).is_none()).map(|f| StartTile::Folder(f.id)),
                     StartTile::Folder(id) => old.folder(*id).and_then(|f| tiles.iter().find(|tile| matches!(tile, StartTile::App(a) if f.apps.contains(a))).cloned()),
                 };
                 if let Some(tile) = replacement {
-                    row.tile = tile;
+                    *target = tile;
                 }
             }
         }
@@ -623,10 +627,25 @@ impl Bar {
     }
 
     pub fn apply_row(&mut self, edit: crate::start::RowEdit) {
-        let crate::start::RowEdit { tile, column, replaces } = edit;
-        self.start_rows.retain(|r| r.tile != tile && Some(&r.tile) != replaces.as_ref());
-        if let Some(column) = column {
-            self.start_rows.push(RowStart { tile, column });
+        match edit {
+            crate::start::RowEdit::Break(tile, column) => {
+                self.start_rows.retain(|r| r.tile != tile);
+                self.start_slots.retain(|r| r.tile != tile);
+                if let Some(column) = column {
+                    self.start_rows.push(RowStart { tile, column });
+                }
+            }
+            crate::start::RowEdit::Slots(mut slots) => {
+                // A new folder takes its destination's index and location. Its
+                // id is only allocated when the drop is committed.
+                if let Some(tiles) = self.start_pins.as_ref().and_then(|pins| pins.tiles(None)) {
+                    for (slot, tile) in slots.iter_mut().zip(tiles) {
+                        slot.tile = tile;
+                    }
+                }
+                self.start_rows.clear();
+                self.start_slots = slots;
+            }
         }
     }
 
@@ -1258,6 +1277,7 @@ impl Default for Bar {
             start_large: vec![],
             start_medium: vec![],
             start_rows: vec![],
+            start_slots: vec![],
             tray_pins: vec![],
             tray_order: vec![],
             by_tray: vec![],
@@ -1510,6 +1530,7 @@ impl Config {
             }
             seen.clear();
             let tiles = pins.tiles(None).unwrap_or_default();
+            self.bar.start_slots.retain(|r| tiles.contains(&r.tile) && seen.insert(r.tile.clone()));
             self.bar.start_rows.retain(|r| tiles.contains(&r.tile) && seen.insert(r.tile.clone()));
         }
         // Old configurations attached Start to the greeting, which is now transient.
