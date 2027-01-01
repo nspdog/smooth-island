@@ -294,6 +294,14 @@ pub fn date_name(st: &State, d: DateShows) -> String {
     }
 }
 
+/// The explicit shortcut needs a target even if the old dock was set to hide it.
+pub fn idle_choice(st: &State) -> AtRest {
+    if st.cfg.pill.island && st.cfg.pill.at_rest == AtRest::Nothing {
+        AtRest::Greeting
+    } else {
+        st.cfg.pill.at_rest
+    }
+}
 /// The ways of the pill to rest, with their names.
 pub fn at_rest() -> [(AtRest, &'static str); 6] {
     [
@@ -401,6 +409,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "status.devices",
             "status.keyboard",
             "status.keyboard_pill",
+            "pill.island",
             "pill.at_rest",
             "pill.brightness",
             "pill.changes",
@@ -480,7 +489,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.chats", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -533,7 +542,7 @@ fn general(l: &mut List) {
     l.select(tr("Language"), "", label, widest, Menu::Language);
     l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
     let size = st.size.unwrap_or(cfg.general.size);
-    l.amount(tr("Size"), &format!("{size}%"), (size - General::SIZE_MIN) / (General::SIZE_MAX - General::SIZE_MIN), Slide::Size);
+    l.amount(tr("Resize the dock"), &format!("{size}%"), General::size_fraction(size), Slide::Size);
     l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
     let [monday, saturday, sunday] = [0, 5, 6].map(|w| capital(weekday_alone(w)));
     l.pick(tr("First day of the week"), "", picks!(cfg.general.week, general.week; tr("Automatic") => Week::Auto, &monday => Week::Monday, &saturday => Week::Saturday, &sunday => Week::Sunday));
@@ -670,6 +679,8 @@ fn bar(l: &mut List) {
         return;
     }
     l.section(tr("Position"));
+    let size = st.size.unwrap_or(cfg.general.size);
+    l.amount(tr("Resize the dock"), &format!("{size}%"), General::size_fraction(size), Slide::Size);
     l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top, tr("Left") => Edge::Left, tr("Right") => Edge::Right));
     l.amount(tr("Distance from the edge"), &format!("{} px", cfg.bar.distance as u32), cfg.bar.distance / Bar::DISTANCE_MAX, Slide::Distance);
     l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
@@ -741,6 +752,9 @@ fn islands(l: &mut List) {
         false => [tr("Left"), tr("Right")],
     };
     for i in Island::ALL.iter().copied() {
+        if crate::layout::bar_island(st, i) {
+            continue;
+        }
         let now = cfg.bar.zone(i);
         let places = [(tr("Off"), None), (ends[0], Some(Zone::Left)), (tr("Middle"), Some(Zone::Middle)), (ends[1], Some(Zone::Right))];
         // The tray is there as soon as something is pinned to it.
@@ -878,10 +892,17 @@ fn pill(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     l.section(tr("Pill"));
+    l.toggle(tr("Dynamic Island"), tr("Show at the top for alerts or Alt+Space"), cfg.pill.island, |c| c.pill.island ^= true);
     let rests = at_rest();
     let widest = rests.iter().map(|r| l.ui.p.measure(r.1, 13.0, 600)).fold(0.0, f32::max);
-    let label = rests.iter().find(|r| r.0 == cfg.pill.at_rest).map_or("", |r| r.1);
-    let about = if cfg.pill.at_rest == AtRest::Nothing { tr("It comes back for music, timers and notifications") } else { tr("What it shows while nothing is going on") };
+    let label = rests.iter().find(|r| r.0 == idle_choice(st)).map_or("", |r| r.1);
+    let about = if cfg.pill.island {
+        "Alt+Space"
+    } else if cfg.pill.at_rest == AtRest::Nothing {
+        tr("It comes back for music, timers and notifications")
+    } else {
+        tr("What it shows while nothing is going on")
+    };
     l.select(tr("The pill at rest"), about, label, widest, Menu::AtRest);
     match cfg.pill.at_rest {
         AtRest::Words => l.field(tr("Your own words"), tr("Without any, it greets you"), Field::Words, &super::bar::greeting(st)),
@@ -1064,10 +1085,8 @@ fn search(l: &mut List) {
     }
     l.choose(tr("Start button"), if now == StartButton::Hidden && cfg.general.win_key { tr("The Windows key still opens Start") } else { "" }, &buttons);
     l.toggle(tr("Use the Start menu of Windows"), if cfg.general.search_key { tr("Win+S still opens this one") } else { "" }, cfg.search.windows_start, |c| c.search.windows_start ^= true);
-    // Floating panels are at their buttons, and so is Start then.
-    let places = [(tr("At the pill"), StartAt::Pill), (tr("In the middle"), StartAt::Middle), (tr("At its button"), StartAt::Button)];
-    let places = &places[cfg.bar.floats() as usize..];
-    let now = places.iter().map(|p| p.1).find(|p| *p == cfg.search.start_at).unwrap_or(StartAt::Button);
+    let places = [(tr("In the middle"), StartAt::Middle), (tr("At its button"), StartAt::Button)];
+    let now = cfg.search.start_at;
     let put = |to: StartAt| -> Change { Rc::new(move |c: &mut Config| c.search.start_at = to) };
     l.pick(tr("Where Start opens"), "", &places.iter().map(|(name, to)| (*name, now == *to, put(*to))).collect::<Vec<_>>());
     l.pick(tr("Size of Start"), "", picks!(cfg.search.start_size, search.start_size; tr("Small") => StartSize::Small, tr("Normal") => StartSize::Normal, tr("Large") => StartSize::Large));
@@ -1154,6 +1173,7 @@ fn keys(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     l.section(tr("Taken over from Windows"));
+    l.toggle("Alt+Space", tr("Dynamic Island"), cfg.pill.island, |c| c.pill.island ^= true);
     l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X"), cfg.general.win_key, |c| c.general.win_key ^= true);
     l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del or Ctrl+W closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
     if cfg.general.alt_tab {
@@ -1247,6 +1267,9 @@ fn ai(l: &mut List) {
         c.ai.ask_codex = !(c.ai.codex && c.ai.ask_codex);
         c.ai.codex |= c.ai.ask_codex;
     });
+    if cfg.ai.codex {
+        l.toggle(tr("ChatGPT chats"), tr("Local names, progress and notifications"), cfg.ai.chats, |c| c.ai.chats ^= true);
+    }
     for (i, s) in cfg.ai.sources.iter().enumerate() {
         let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
         let sub = match st.found.own.get(i) {
@@ -1440,10 +1463,14 @@ mod tests {
             "games.exes",
             "bar.pins",
             "bar.start_pins",
+            "bar.start_large",
+            "bar.start_medium",
+            "bar.start_rows",
             "bar.hidden_apps",
             "bar.always_show",
             "bar.icons",
             "bar.profiles",
+            "bar.sites",
             "bar.tray_pins",
             "bar.tray_order",
             "bar.by_tray",

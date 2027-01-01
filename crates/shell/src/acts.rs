@@ -147,6 +147,7 @@ impl App {
             // The menu has the keyboard at the moment.
             Act::Keyboard(id) => self.type_with(if self.before != 0 { self.before } else { wins::foreground() }, id),
 
+            Act::App(id) | Act::One(id, _) if smooth_core::sites::is_site(&id) => self.launch(id, false),
             Act::App(id) if at.slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.several == Several::Show && self.windows_of(&id, at.monitor).len() > 1 => {
                 let w = What::Windows(id);
                 // Those that pointing has brought stay with the first click.
@@ -204,6 +205,7 @@ impl App {
             }
             Act::StartTile(Tile::App(id)) => self.launch(id, false),
             Act::StartTile(Tile::Folder(id)) => self.show_folder(Some(id)),
+            Act::SizeTile(tile, size) => self.size_tile(tile, size),
             Act::EditFolder(id) => {
                 self.show_folder(Some(id));
                 let Some(f) = self.st.start_folder() else { return };
@@ -292,6 +294,10 @@ impl App {
                 util::thread("empty bin", util::empty_recycle_bin);
             }
             Act::Hush(id, flash) => {
+                if self.st.chat_notice.as_ref().is_some_and(|c| self.st.sender(&c.note) == id) {
+                    self.st.chat_notice = None;
+                    self.dirty |= topic::LIMITS;
+                }
                 if self.st.toast.as_ref().is_some_and(|t| self.st.sender(&t.note) == id) {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
@@ -423,6 +429,21 @@ impl App {
                     self.act(Act::Url(link), at);
                 }
             }
+            Act::Chat(id) => self.open_chat(Some(&id)),
+            Act::ChatNotice(open) => {
+                let Some(banner) = self.st.chat_notice.take() else { return };
+                self.dirty |= topic::LIMITS;
+                let n = banner.note;
+                if open {
+                    if n.id != 0 && self.st.note(n.id).is_some() {
+                        self.act(Act::NoteOpen(n.id), at);
+                    } else if let Some(Click::Open(link)) = n.click {
+                        self.note_link(link, at);
+                    } else if !n.tray.as_ref().is_some_and(tray::balloon_clicked) {
+                        self.show(&self.st.sender(&n));
+                    }
+                }
+            }
             Act::NoteOpen(id) => {
                 let note = self.st.note(id).cloned();
                 // After a while of focus: to the break that has begun, and to what came in the meantime.
@@ -430,7 +451,7 @@ impl App {
                 self.dismiss(id);
                 match note {
                     _ if home => self.open(What::Home, Some(at.monitor), None),
-                    Some(notify::Note { click: Some(Click::Open(l)), .. }) => self.act(Act::Url(l), at),
+                    Some(notify::Note { click: Some(Click::Open(l)), .. }) => self.note_link(l, at),
                     Some(notify::Note { click: Some(c @ Click::Tell(_)), aumid, app, .. }) if !aumid.is_empty() => self.hand_over(aumid, &app, c),
                     Some(n) if n.tray.as_ref().is_some_and(tray::balloon_clicked) => {
                         // Not every program listens. Then its window has to do.
@@ -456,7 +477,8 @@ impl App {
                 self.to.notes(notify::Cmd::Clear);
                 self.st.notes.clear();
                 self.st.toast = None;
-                self.dirty |= topic::NOTES;
+                self.st.chat_notice = None;
+                self.dirty |= topic::NOTES | topic::LIMITS;
             }
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
@@ -876,10 +898,13 @@ impl App {
         self.poke(&self.st.icon_of(id, w), Poke::Hop(STEP));
         wins::activate(w);
     }
-    fn launch(&mut self, id: String, admin: bool) {
+    pub fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
         self.starts(&id);
+        if smooth_core::sites::is_site(&id) {
+            return self.open_page(id);
+        }
         let profile = self.st.profile(&id).cloned();
         util::thread("launch", move || {
             if let Some(p) = profile {
@@ -912,7 +937,20 @@ impl App {
             self.close(true);
         }
     }
+    /// Generated completion links must target the same packaged client from
+    /// both surfaces, even if another app also handles the protocol.
+    fn note_link(&mut self, link: String, at: At) {
+        if let Some(id) = smooth_core::chats::from_link(&link) {
+            self.open_chat(Some(id));
+        } else {
+            self.act(Act::Url(link), at);
+        }
+    }
     fn dismiss(&mut self, id: u32) {
+        if id != 0 && self.st.chat_notice.as_ref().is_some_and(|c| c.note.id == id) {
+            self.st.chat_notice = None;
+            self.dirty |= topic::LIMITS;
+        }
         // Windows may have filed the message of a tray icon under a number of its own.
         let shown = self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == 0 && id == 0);
         if let Some(filed) = shown.and_then(|c| self.st.notes.iter().find(|n| self.st.same_message(c, n))).map(|n| n.id) {
@@ -980,11 +1018,31 @@ impl App {
     pub fn arrange(&mut self, f: impl FnOnce(&mut StartPins)) {
         let mut pins = self.st.start_pins();
         f(&mut pins);
-        self.set(|c| c.bar.start_pins = Some(pins));
+        self.commit_pins(pins, None);
+    }
+
+    pub fn commit_pins(&mut self, pins: StartPins, row: Option<smooth_core::start::RowEdit>) {
+        self.set(|c| {
+            c.bar.replace_start_pins(pins);
+            if let Some(edit) = row {
+                c.bar.apply_row(edit);
+            }
+        });
         if self.st.start_folder.is_some() && self.st.start_folder().is_none() {
             self.show_folder(None);
         }
     }
+    pub fn size_tile(&mut self, tile: Tile, size: smooth_core::start::Size) {
+        let pins = self.st.start_pins();
+        if self.st.cfg.bar.pin_size(&tile) == size || !pins.tiles(self.st.start_folder).is_some_and(|v| v.contains(&tile)) {
+            return;
+        }
+        self.set(|c| {
+            c.bar.start_pins = Some(pins);
+            c.bar.size_pin(tile, size);
+        });
+    }
+
     pub fn show_folder(&mut self, id: Option<u32>) {
         self.show_focus(None);
         self.set_field(id.is_none().then_some(Field::Search));
@@ -1064,6 +1122,7 @@ impl App {
                     self.say(tr(if path { "There is no such file" } else { "Only addresses that start with https:// work" }), "");
                 }
             }
+            Field::Prompt => self.open_chat(None),
             Field::Limits => {
                 // Explorer copies paths in quotes.
                 let from = text.trim().trim_matches('"').to_string();

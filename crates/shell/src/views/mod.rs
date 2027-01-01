@@ -103,7 +103,8 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Disk) => DISKS,
         What::Island(I::Network) => TRAFFIC,
         What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
+        What::Island(I::Ai) => LIMITS | CLOCK,
+        What::Widget(I::Ai) => LIMITS | CLOCK | EDIT | ICONS | APPS,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
@@ -183,6 +184,8 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                 }
             } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
+        What::Island(I::Ai) => ("ai".into(), st.chat_notice(monitor).map_or(String::new(), |n| format!("{}:{}", n.id, n.at))),
+        What::Widget(I::Ai) => ("limits".into(), st.chats.iter().flatten().map(|c| format!("{}{:?}", c.id, c.phase)).collect()),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
@@ -236,7 +239,7 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 /// Corner radius of glass of that size.
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
-        What::Island(_) => (w.min(h) / 2.0).min(24.0),
+        What::Island(i) => (w.min(h) / 2.0).min(24.0 * bar::factor(st, *i)),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,

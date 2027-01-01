@@ -97,7 +97,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
 }
 fn app_actions(st: &State, id: &str, app: Option<&App>) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
-    if !id.starts_with("steam:") {
+    if !id.starts_with("steam:") && !smooth_core::sites::is_site(id) {
         run.push((g::SHIELD, tr("Run as administrator"), Act::Admin(id.into())));
     }
     run.extend(app_place(id, app));

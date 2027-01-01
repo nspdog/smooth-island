@@ -87,6 +87,8 @@ pub enum Msg {
     NotOpened(String),
     /// To be pinned to the bar behind that app, or first of all.
     Dropped(Vec<smooth_core::tasks::Shortcut>, Option<String>),
+    Page(crate::sites::Pin),
+    PageWindow(String, (isize, u32)),
     /// A file that could not be written.
     NotSaved(PathBuf),
     Icon(String, Option<Pixels>),
@@ -113,6 +115,10 @@ pub enum Msg {
     Limits(Vec<Plan>, Found),
     /// One of the programs has answered, or a file with limits was written.
     MoreLimits,
+    /// Only chat names and the state of their most recent turns.
+    Chats(u64, Option<Vec<smooth_core::chats::Chat>>),
+    ChatsChanged,
+    ChatOpened(Option<String>, bool),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
@@ -741,7 +747,7 @@ fn claude_app(f: Dated) -> Option<Plan> {
     }
     usage::claude_app(&kept.as_ref()?.1, os::util::now())
 }
-fn codex_home() -> Option<PathBuf> {
+pub fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
 }
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {

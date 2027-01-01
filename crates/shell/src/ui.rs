@@ -230,8 +230,13 @@ impl PartialEq for Drawn {
 #[derive(Default, Clone)]
 pub struct Out {
     pub spots: Vec<Spot>,
-    /// Full cells, including the spaces between shortcuts and the end of the last row.
+    /// Full cells, including each shortcut's gutters, in visual reading order.
     pub pin_cells: Vec<Rect>,
+    /// Base cell side and y interval of the optional next row, in body units.
+    pub pin_side: f32,
+    pub pin_landing: Option<(f32, f32)>,
+    pub pin_breaks: Vec<usize>,
+    pub pin_gap: Option<usize>,
     /// Where the scrolled part goes and how tall it is.
     pub body: Option<(Rect, f32)>,
     /// The same for the list of the day.
@@ -274,6 +279,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// The compositor paints each Start pin on its own layer. Offline renders paint them inline.
+    pub live_pins: bool,
 }
 
 /// What depends on the screen the view is on.
@@ -296,7 +303,7 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, live_pins: false }
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.
@@ -429,6 +436,23 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.fill(fill, q, self.c.accent);
         if let Some(gl) = glyph {
             self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
+        }
+        if slide == Slide::Size {
+            // Centre each mark on the thumb's actual travel (70 to 150 in steps of five).
+            for step in 0..=16 {
+                let t = step as f32 / 16.0;
+                let x = r.x + q + (r.w - r.h) * t;
+                let ink = if x <= fill.right() { self.c.on_accent } else { self.c.text };
+                let h = if step == 6 {
+                    10.0
+                } else if step % 2 == 0 {
+                    6.0
+                } else {
+                    3.0
+                };
+                self.p.fill(rect(x - 0.65, r.cy() - h / 2.0, 1.3, h), 0.65, ink.alpha(0.5));
+            }
+            self.p.circle(fill.right() - q, r.cy(), 4.5, self.c.on_accent);
         }
         let s = self.spot(r, label, q, Act::Slide(slide));
         s.role = Role::Slider;

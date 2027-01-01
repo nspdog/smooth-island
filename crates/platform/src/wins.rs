@@ -322,6 +322,55 @@ pub fn front(h: isize) {
     crate::util::foreground(unsafe { GetLastActivePopup(hwnd(h)) });
 }
 
+/// A short-lived snapshot while Explorer processes the dock's new reservation.
+/// A new window (even one on the same display) never enters this list.
+pub(crate) struct Maximised {
+    handle: isize,
+    pid: u32,
+    monitor: isize,
+    rect: Sides,
+}
+
+impl Maximised {
+    fn read(h: HWND) -> Option<Self> {
+        unsafe {
+            if !IsZoomed(h).as_bool() || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || cloaked(h) {
+                return None;
+            }
+            let pid = pid(h);
+            if pid == 0 || pid == GetCurrentProcessId() || fullscreen(id(h)).is_some() {
+                return None;
+            }
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).ok()?;
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+            Some(Self { handle: id(h), pid, monitor, rect: [r.left, r.top, r.right, r.bottom] })
+        }
+    }
+
+    pub(crate) fn snapshot() -> Vec<Self> {
+        all().into_iter().filter_map(Self::read).collect()
+    }
+
+    /// Do not chase changes after this single pass. In particular a later
+    /// maximise, a user resize or a monitor change must always win.
+    pub(crate) fn keep(&self, rooms: &[(isize, Sides, Sides)]) {
+        let Some((_, old, new)) = rooms.iter().find(|r| r.0 == self.monitor) else { return };
+        let h = hwnd(self.handle);
+        let Some(now) = Self::read(h) else { return };
+        if self.pid != now.pid || self.monitor != now.monitor {
+            return;
+        }
+        unsafe {
+            let most = 20 * GetDpiForWindow(h).max(96) as i32 / 96;
+            if smooth_core::layout::pulled_to_dock(self.rect, now.rect, *old, *new, most) {
+                let [x, y, right, bottom] = self.rect;
+                let _ = SetWindowPos(h, None, x, y, right - x, bottom - y, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        }
+    }
+}
+
 /// Move what is maximised to the room there is now, for each screen: its number, the old room and the new one. Windows does that by
 /// itself, but not always, and not always all the way. What is full screen stays as it is.
 pub fn follow(rooms: &[(isize, Sides, Sides)]) {
@@ -822,6 +871,8 @@ pub fn hide_bubble(h: isize) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    /// Chrome is showing a new browser window while the pointer holds a tab.
+    ChromeDrag(isize),
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
     /// Another process took the foreground.
@@ -911,6 +962,8 @@ pub fn watch(post: Post<Change>) {
             }
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
+            EVENT_SYSTEM_MOVESIZESTART if class(h) == crate::chrome::CLASS && crate::chrome::dragging(h) => Change::ChromeDrag(id(h)),
+            EVENT_SYSTEM_MOVESIZESTART => return,
             EVENT_OBJECT_LOCATIONCHANGE => {
                 let now = Instant::now();
                 if unsafe { GetAncestor(h, GA_ROOT) } != h || MOVED.get().is_some_and(|t| now - t < MOVES) {
@@ -923,6 +976,7 @@ pub fn watch(post: Post<Change>) {
                 match class(h).as_str() {
                     "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {}
                     ISLAND if is_bubble(h) => return tell(Change::Bubble(id(h))),
+                    crate::chrome::CLASS if crate::chrome::dragging(h) => return tell(Change::ChromeDrag(id(h))),
                     _ => return,
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
@@ -986,7 +1040,7 @@ pub fn watch(post: Post<Change>) {
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {

@@ -20,6 +20,7 @@ use smooth_platform::tray::Pace;
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
+pub const GRIP: f32 = 14.0;
 /// The sprite of the mark, among those of the apps, and the picture for it among the chosen ones.
 pub const START: &str = "start:";
 pub const BIN: &str = "shell:RecycleBinFolder";
@@ -44,7 +45,7 @@ struct Flow<'u, 'a, 'p> {
 impl<'a, 'p> Flow<'_, 'a, 'p> {
     /// An island that runs down is as wide as others are high, so texts have a line each.
     fn new<'u>(ui: Option<&'u mut Ui<'a, 'p>>, sh: &'u Shared, st: &State, ctx: Ctx, i: Island) -> Flow<'u, 'a, 'p> {
-        let down = st.cfg.bar.edge.upright() && (i != Island::Pill || !st.pill_lies(ctx.monitor));
+        let down = st.cfg.bar.edge.upright() && (i != Island::Pill || !st.cfg.pill.island && !st.pill_lies(ctx.monitor));
         let h = match i {
             Island::Pill if down => PILL_H,
             Island::Pill => pill_height(st, ctx.monitor),
@@ -107,16 +108,28 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
+/// The dock has a local scale. Everything outside its resting islands stays in monitor DIPs.
+pub fn zoom(st: &State) -> f32 {
+    st.size.unwrap_or(st.cfg.general.size) / 100.0
+}
+pub fn factor(st: &State, i: Island) -> f32 {
+    if crate::layout::bar_island(st, i) {
+        1.0
+    } else {
+        zoom(st)
+    }
+}
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     let mut f = Flow::new(None, sh, st, ctx, i);
     island(&mut f, st, ctx, i);
-    f.size()
+    let ((w, h), k) = (f.size(), factor(st, i));
+    (w * k, h * k)
 }
 /// How much of an upright bar the pill keeps, whatever it says and however large it is for that.
 pub fn pill_slot(st: &State, sh: &Shared) -> f32 {
     let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: PILL_H, down: true };
     brief(&mut f, st, st.pill_rest());
-    f.x.ceil()
+    f.x.ceil() * factor(st, Island::Pill)
 }
 /// How wide the pill is when it lies, also while it does not.
 pub fn pill_width(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
@@ -131,11 +144,42 @@ pub fn pill_height(st: &State, monitor: isize) -> f32 {
     }
 }
 pub fn draw(ui: &mut Ui, i: Island) {
+    let (st, ctx, k) = (ui.st, ui.ctx, factor(ui.st, i));
+    if k == 1.0 {
+        return draw_at_rest(ui, i);
+    }
+    // Both the plate and the live parts start in the same design units.
+    // Expose all geometry in screen DIPs exactly once, before Ui::done mirrors it.
+    let mut out = ui.p.scaled(k, |p| {
+        let mut local = Ui::new(p, st, ctx);
+        draw_at_rest(&mut local, i);
+        local.out
+    });
+    for spot in &mut out.spots {
+        spot.r = spot.r.scale(k);
+        spot.glow = spot.glow.map(|r| r * k);
+    }
+    for sprite in &mut out.sprites {
+        sprite.r = sprite.r.scale(k);
+    }
+    if let Some((r, _)) = &mut out.wave {
+        *r = r.scale(k);
+    }
+    for (r, _, style) in out.marquee.iter_mut().chain(&mut out.verse) {
+        *r = r.scale(k);
+        style.size *= k;
+    }
+    ui.out = out;
+}
+
+fn draw_at_rest(ui: &mut Ui, i: Island) {
     let (st, ctx) = (ui.st, ui.ctx);
     let (sh, upright) = (ui.p.shared(), st.cfg.bar.edge.upright());
     if let Some(whole) = whole(st, i, ctx.monitor) {
         let a = ui.p.area();
-        let s = ui.spot(a, &whole.0, super::radius(st, &What::Island(i), (a.w, a.h)), whole.1);
+        let k = factor(st, i);
+        let glow = super::radius(st, &What::Island(i), (a.w * k, a.h * k)) / k;
+        let s = ui.spot(a, &whole.0, glow, whole.1);
         let toast = st.toast.as_ref().filter(|_| i == Island::Pill && st.pill(ctx.monitor) == Pill::Toast);
         s.alt = toast.and_then(|t| super::note::about(st, &t.note, t.to == To::Flash)).unwrap_or(Act::Open(What::Menu(Menu::Bar)));
         s.detail = detail(st, i, ctx.monitor);
@@ -146,6 +190,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         };
         s.tip = match i {
             // A number alone says neither which limit it is nor whether that much is used or left.
+            Island::Ai if st.chat_notice(ctx.monitor).is_some() => None,
             Island::Ai => Some(s.detail.clone()).filter(|d| !d.is_empty()),
             Island::ShowDesktop => Some(s.label.clone()),
             // What was left out, and which number it is.
@@ -158,6 +203,10 @@ pub fn draw(ui: &mut Ui, i: Island) {
         };
     }
     island(&mut Flow::new(Some(ui), sh, st, ctx, i), st, ctx, i);
+    if i == Island::Ai && st.chat_notice(ctx.monitor).is_none() && st.chats.iter().flatten().any(|c| c.phase == Phase::Working) {
+        let area = ui.p.area();
+        ui.p.circle(area.right() - 9.0, 9.0, 3.0, ui.c.accent);
+    }
 }
 
 /// The meters, which need no new picture while what they say stays the same.
@@ -255,7 +304,10 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
         Island::Gpu => w("Graphics card"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
-        Island::Ai => w("AI limits"),
+        Island::Ai => match st.chat_notice(monitor) {
+            Some(n) => Some((pair("ChatGPT", format!("{}. {}", n.title, n.body)), Act::ChatNotice(true))),
+            None => w("AI limits"),
+        },
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -486,7 +538,7 @@ pub fn status(st: &State) -> Vec<String> {
 
 /// The pinned icons, and how many of them a screen has room for. Without the arrow one place is for the number of the others.
 fn pinned_tray(st: &State, ctx: Ctx) -> (Vec<usize>, usize) {
-    let (pins, slots) = (st.tray_pins(), ((st.cfg.bar.edge.turn((ctx.w, ctx.h)).0 * 0.18 / 32.0) as usize).max(2));
+    let (pins, slots) = (st.tray_pins(), ((st.cfg.bar.edge.turn((ctx.w, ctx.h)).0 * 0.18 / (32.0 * zoom(st))) as usize).max(2));
     let visible = if pins.len() > slots && !st.cfg.bar.tray_arrow { slots - 1 } else { pins.len().min(slots) };
     (pins, visible)
 }
@@ -827,6 +879,22 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
         }
         Island::Ai => {
+            if let Some(n) = st.chat_notice(ctx.monitor) {
+                let title = if n.title.is_empty() { "ChatGPT" } else { &n.title };
+                let body = if n.body.is_empty() { "ChatGPT" } else { &n.body };
+                let width = f.wide(title, 12.5, 600).max(f.wide(body, 11.5, 400)).ceil() + 2.0;
+                f.add(23.0, |ui, r| super::marks::draw(ui.p, "ChatGPT", r.center(21.0, 21.0), c.text));
+                f.gap(9.0);
+                f.add(width.clamp(90.0, (ctx.w * 0.15 / zoom(st)).clamp(90.0, 195.0)), |ui, r| {
+                    ui.text(title, rect(r.x, r.cy() - 17.0, r.w, 17.0), 12.5, 600, c.text);
+                    ui.text(body, rect(r.x, r.cy(), r.w, 16.0), 11.5, 400, c.dim);
+                });
+                f.gap(4.0);
+                f.add(28.0, |ui, r| {
+                    ui.icon_button(r.center(26.0, 26.0), g::CLOSE, tr("Dismiss"), Act::ChatNotice(false));
+                });
+                return f.gap(7.0);
+            }
             let cfg = &st.cfg.ai;
             // Small things, quiet until a limit is nearly used up. The rest is a click away.
             let quiet = matches!(cfg.detail, Detail::Rings | Detail::Apart);
@@ -1012,7 +1080,7 @@ pub fn titles(st: &State, ctx: Ctx) -> (f32, f32) {
     }
     let all = st.tasks_on(ctx.monitor);
     let n = all.iter().filter(|t| !t.windows.is_empty()).count() as f32;
-    let each = ((ctx.w * 0.42 - all.len() as f32 * SLOT) / n.max(1.0)).min(130.0).floor();
+    let each = ((ctx.w * 0.42 / zoom(st) - all.len() as f32 * SLOT) / n.max(1.0)).min(130.0).floor();
     if each < 44.0 {
         (0.0, 0.0)
     } else {
@@ -1042,6 +1110,16 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             s.pic = Some(START.into());
         });
     }
+    // The thin line has a full-height target, even on a narrow vertical dock.
+    f.add(GRIP, |ui, r| {
+        ui.p.fill(cell(r, edge, 2.0, 20.0), 1.0, c.faint);
+        let label = tr("Resize the dock");
+        let s = ui.spot(cell(r, edge, GRIP, 34.0), label, 7.0, Act::Slide(Slide::Size));
+        s.role = Role::Slider;
+        let size = st.size.unwrap_or(st.cfg.general.size);
+        s.value = smooth_core::config::General::size_fraction(size);
+        s.tip = Some(format!("{label} · {size}%"));
+    });
     let n = tasks.len().min(ctx.apps);
     for (i, t) in tasks[..n].iter().enumerate() {
         let title = if t.windows.is_empty() { 0.0 } else { title };
@@ -1303,7 +1381,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             let shown = w.clamp(60.0, 210.0);
             let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) else {
                 if singing(st) {
-                    f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
+                    f.add(LYRIC.min(ctx.w * 0.16 / factor(st, Island::Pill)), |ui, r| sung(ui, st, t, r));
                 } else {
                     f.add(shown, |ui, r| song(ui, st, t, r));
                 }
@@ -1700,6 +1778,38 @@ mod tests {
         smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None }
     }
     #[test]
+    fn dock_spots_and_icons_share_the_same_scale_on_every_edge() {
+        use super::*;
+        let easel = crate::ui::tests::Easel::new();
+        let mut st = State::new(Default::default(), plain());
+        st.tasks = (0..3).map(|i| smooth_core::tasks::Task { id: format!("app{i}"), ..Default::default() }).collect();
+        let ctx = Ctx { apps: 3, monitor: 0, w: 1920.0, h: 1080.0 };
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        for &edge in Edge::ALL {
+            st.cfg.bar.edge = edge;
+            for rtl in [false, true] {
+                st.rtl = rtl;
+                for percent in [70.0, 100.0, 114.0, 150.0] {
+                    st.size = Some(percent);
+                    let k = percent / 100.0;
+                    let dims = size(&st, &sh, ctx, Island::Apps);
+                    let out = easel.draw(&st, ctx, dims, |ui| draw(ui, Island::Apps));
+                    let grip = out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Size))).unwrap();
+                    assert_eq!(grip.value, smooth_core::config::General::size_fraction(percent));
+                    assert!((edge.turn((grip.r.w, grip.r.h)).0 - GRIP * k).abs() < 0.001);
+                    let icons: Vec<_> = out.sprites.iter().filter(|s| s.magnify).collect();
+                    assert_eq!(icons.len(), 4);
+                    for s in icons {
+                        let hit = out.spots.iter().find(|spot| spot.pic.as_ref() == Some(&s.key)).unwrap();
+                        assert_eq!(s.r.w, st.cfg.bar.icon_size * k);
+                        assert!(hit.r.contains(s.r.cx(), s.r.cy()));
+                        assert!(!grip.r.contains(s.r.cx(), s.r.cy()));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;
         let st = State::new(Default::default(), plain());
@@ -1842,6 +1952,7 @@ mod tests {
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 4, monitor: 0, w: 1920.0, h: 1080.0 };
         let mut st = State::new(Default::default(), plain());
+        st.cfg.pill.island = false;
         st.cfg.status.seconds = true;
         st.battery = Some(smooth_platform::power::Battery { percent: 100, charging: false, plugged: true, saver: false, minutes: None });
         st.track = Some(crate::state::tests::track("player", true));

@@ -73,6 +73,7 @@ pub struct DragIcon {
 
 impl DragIcon {
     pub fn grouping(&self, on: bool, motion: Motion) {
+        let _ = scale(&self.layer.visual, None, if on { 0.53 } else { 1.0 }, motion.feedback(), Duration::ZERO);
         let _ = fade(&self.layer.visual, None, if on { 0.0 } else { 0.85 }, motion.content_in(), Duration::ZERO);
     }
 
@@ -93,8 +94,12 @@ struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
-    /// Only during a drag. The tile and its label travel together in the scroller.
+    /// The tile and its label travel together in the scroller, also when a neighbour grows.
     pins: HashMap<Tile, (Layer, Rect, bool)>,
+    pin_label: Option<Layer>,
+    mask_pins: bool,
+    corner: Option<Layer>,
+    corner_at: Option<Rect>,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -149,6 +154,10 @@ impl Body {
             scroller,
             strips: BTreeMap::new(),
             pins: HashMap::new(),
+            pin_label: None,
+            mask_pins: false,
+            corner: None,
+            corner_at: None,
             hover,
             ring: None,
             focus: None,
@@ -195,6 +204,7 @@ impl Body {
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    ui.live_pins = true;
                     if self.day.is_some() {
                         views::day(&mut ui);
                     } else {
@@ -212,8 +222,24 @@ impl Body {
                 kids.InsertAtBottom(&l.visual)?;
             }
         }
-        if !self.pins.is_empty() || !self.out.pin_cells.is_empty() && cx.st.pin_drag.is_some() {
-            self.moving_pins(cx, w)?;
+        if *w == What::Start && cx.st.cfg.search.pinned {
+            if self.pin_label.is_none() {
+                let l = cx.gfx.layer()?;
+                l.paint(self.area.w, views::start::HEADER, k, |p| {
+                    let ui = Ui::new(p, cx.st, cx.ctx);
+                    views::start::pins_header(&ui, ui.p.area());
+                })?;
+                if self.limit() > 0.0 {
+                    soft_edges(cx.gfx, &l, &self.scroller.cast()?, 0.0, self.area.h * k, self.total * k, 26.0 * k)?;
+                }
+                kids.InsertBelow(&l.visual, &self.hover.visual)?;
+                self.pin_label = Some(l);
+            }
+        } else if let Some(l) = self.pin_label.take() {
+            kids.Remove(&l.visual)?;
+        }
+        if !self.pins.is_empty() || !self.out.pin_cells.is_empty() {
+            self.moving_pins(cx, w, again, top, end)?;
         }
         match self.out.ring {
             Some((r, q)) => {
@@ -260,53 +286,109 @@ impl Body {
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         self.mark(cx.scale, spring)
     }
-    fn moving_pins(&mut self, cx: &Cx, w: &What) -> Result<()> {
+    fn moving_pins(&mut self, cx: &Cx, w: &What, repaint: bool, top: f32, end: f32) -> Result<()> {
         let kids = self.scroller.Children()?;
         let mut old = std::mem::take(&mut self.pins);
-        if let Some(d) = cx.st.pin_drag.as_ref().filter(|d| d.folder.is_some() == matches!(w, What::StartFolder(_))) {
-            for (i, tile) in d.tiles.iter().enumerate() {
-                if i == d.from {
-                    continue;
-                }
-                let Some(&cell) = self.out.pin_cells.get(d.position(i)) else { continue };
-                if cell.bottom() < self.scroll - cell.h || cell.y > self.scroll + self.area.h + cell.h {
-                    continue;
-                }
-                let r = px(cell, cx.scale);
-                let group = d.target == Target::Group(i);
-                let previous = old.remove(tile);
-                let fresh = previous.is_none();
-                let (layer, prev, was_group) = match previous {
-                    Some(l) => l,
-                    None => {
-                        let l = cx.gfx.layer()?;
-                        kids.InsertAtTop(&l.visual)?;
-                        let start = px(self.out.pin_cells.get(i).copied().unwrap_or(cell), cx.scale);
-                        glide(&l.visual, start.x, start.y, None)?;
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
-                        (l, start, false)
-                    }
-                };
-                if fresh || was_group != group || layer.stale() || prev.w != r.w || prev.h != r.h {
-                    layer.paint(cell.w, cell.h, cx.scale, |p| {
-                        let ui = Ui::new(p, cx.st, cx.ctx);
-                        views::start::paint_tile(&ui, ui.p.area(), tile, d.preview(i));
-                    })?;
-                }
-                if prev != r {
-                    glide(&layer.visual, r.x, r.y, cx.motion.follow())?;
-                }
-                if group && !was_group {
-                    scale(&layer.visual, Some(0.62), 1.0, cx.motion.bounce(), Duration::ZERO)?;
-                    fade(&layer.visual, Some(0.45), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                }
-                self.pins.insert(tile.clone(), (layer, r, group));
+        let drag = cx.st.pin_drag.as_ref().filter(|d| d.folder.is_some() == matches!(w, What::StartFolder(_)));
+        for i in 0..self.out.pin_cells.len() {
+            if drag.is_some_and(|d| i == d.from) {
+                continue;
             }
+            let tile = match drag {
+                Some(d) => &d.tiles[i],
+                None => {
+                    let Some(Act::StartTile(t)) = self.out.spots.get(i).map(|s| &s.act) else { continue };
+                    t
+                }
+            };
+            let cell = self.out.pin_cells[drag.map_or(i, |d| d.position(i))];
+            if cell.bottom() < top - cell.h || cell.y > end + self.area.h + cell.h {
+                continue;
+            }
+            let r = px(cell, cx.scale);
+            let group = drag.is_some_and(|d| d.target == Target::Group(i));
+            // Reuse the destination's layer when a pair becomes a folder.
+            // Its glide can continue even when removing the first app closes a gap.
+            let mut paired = false;
+            let previous = old.remove(tile).or_else(|| {
+                let Tile::Folder(id) = tile else { return None };
+                let first = cx.st.cfg.bar.start_pins.as_ref()?.folder(*id)?.apps.first()?;
+                let layer = old.remove(&Tile::App(first.clone()))?;
+                paired = true;
+                Some(layer)
+            });
+            let fresh = previous.is_none();
+            let (layer, prev, was_group) = match previous {
+                Some(l) => l,
+                None => {
+                    let l = cx.gfx.layer()?;
+                    kids.InsertBelow(&l.visual, &self.hover.visual)?;
+                    glide(&l.visual, r.x, r.y, None)?;
+                    (l, r, false)
+                }
+            };
+            let resized = (prev.h - r.h).abs() > 2.0;
+            if fresh || paired || repaint || was_group != group || layer.stale() || prev.w != r.w || prev.h != r.h {
+                layer.paint(cell.w, cell.h, cx.scale, |p| {
+                    let ui = Ui::new(p, cx.st, cx.ctx);
+                    views::start::paint_tile(&ui, ui.p.area(), tile, drag.and_then(|d| d.preview(i)));
+                })?;
+            }
+            if fresh || self.mask_pins || prev.y != r.y {
+                if self.limit() > 0.0 {
+                    soft_edges(cx.gfx, &layer, &self.scroller.cast()?, r.y, self.area.h * cx.scale, self.total * cx.scale, 26.0 * cx.scale)?;
+                } else if !fresh {
+                    layer.visual.SetBrush(layer.brush())?;
+                }
+            }
+            if (prev.x, prev.y) != (r.x, r.y) {
+                glide(&layer.visual, r.x, r.y, cx.motion.follow())?;
+            }
+            if resized {
+                // The upper leading corner is the fixed point under the hand.
+                layer.visual.SetCenterPoint(Vector3 { X: if self.rtl { r.w } else { 0.0 }, Y: 0.0, Z: 0.0 })?;
+                scale(&layer.visual, Some(prev.h / r.h), 1.0, cx.motion.panel(), Duration::ZERO)?;
+            } else if (group || paired) && !was_group {
+                layer.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                scale(&layer.visual, Some(0.78), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                fade(&layer.visual, Some(0.45), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+            }
+            self.pins.insert(tile.clone(), (layer, r, group));
         }
         for (layer, ..) in old.into_values() {
             kids.Remove(&layer.visual)?;
         }
+        self.mask_pins = false;
         Ok(())
+    }
+
+    /// One small grip follows the hovered pin. It is not a second focus stop.
+    fn show_corner(&mut self, cx: &Cx, at: Option<Rect>, time: Duration) -> Result<()> {
+        if std::mem::replace(&mut self.corner_at, at) == at {
+            return Ok(());
+        }
+        let Some(r) = at else {
+            if let Some(l) = &self.corner {
+                fade(&l.visual, None, 0.0, time, Duration::ZERO)?;
+            }
+            return Ok(());
+        };
+        let handle = views::start::corner(r, self.rtl);
+        if self.corner.is_none() {
+            let l = cx.gfx.layer()?;
+            l.paint(handle.w, handle.h, cx.scale, |p| {
+                p.mirror(self.rtl);
+                for (u, v) in [(12.0, 7.0), (12.0, 10.0), (12.0, 13.0), (9.0, 13.0), (6.0, 13.0), (9.0, 10.0)] {
+                    p.circle(u, v, 1.0, cx.st.pal.dim);
+                }
+            })?;
+            self.scroller.Children()?.InsertAtTop(&l.visual)?;
+            self.corner = Some(l);
+        }
+        let v = &self.corner.as_ref().unwrap().visual;
+        let at = px(handle, cx.scale);
+        glide(v, at.x, at.y, None)?;
+        fade(v, Some(0.0), 1.0, time, Duration::ZERO)
     }
 
     /// Scroll no further than it takes to see all of `r`.
@@ -539,6 +621,8 @@ impl Page {
             }
             return Ok(None);
         };
+        let mut previous_grid = None;
+        let grid_end = |b: &Body| b.out.pin_cells.iter().map(Rect::bottom).fold(0.0f32, f32::max);
         let mut b = match was {
             Some(b) if !swap && b.area == area && b.total == total && b.day == day => b,
             was => {
@@ -551,6 +635,19 @@ impl Page {
                     }
                 } else if let Some(old) = was {
                     self.drop_part(&old.clip);
+                    // A change in the number of grid rows rebuilds the list and its
+                    // edge masks. Bring the live tiles along so the spring survives.
+                    if !old.pins.is_empty() {
+                        if *w == What::Start && cx.st.pin_drag.is_none() {
+                            previous_grid = Some(grid_end(&old));
+                        }
+                        for (layer, ..) in old.pins.values() {
+                            old.scroller.Children()?.Remove(&layer.visual)?;
+                            b.scroller.Children()?.InsertBelow(&layer.visual, &b.hover.visual)?;
+                        }
+                        b.pins = old.pins;
+                        b.mask_pins = true;
+                    }
                     b.scroll = if old.day == day { old.scroll.clamp(0.0, b.limit()) } else { 0.0 };
                     glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
                 }
@@ -560,6 +657,17 @@ impl Page {
             }
         };
         b.paint(cx, w, true)?;
+        // Recent files and All apps move as a unit. The heading and the pins
+        // have their own layers and remain anchored during that movement.
+        if let Some(previous) = previous_grid {
+            let shift = ((previous - grid_end(&b)) * cx.scale).round();
+            if shift != 0.0 {
+                for (i, layer) in &b.strips {
+                    let y = (*i as f32 * tile(cx.scale) * cx.scale).round();
+                    go(&layer.visual, h!("Offset.Y"), Some(y + shift), y, cx.motion.panel(), Duration::ZERO)?;
+                }
+            }
+        }
         b.middle(cx, w)?;
         Ok(Some(b))
     }
@@ -771,7 +879,8 @@ impl Page {
                     d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let resized = (live.sprite.r.w, live.sprite.r.h) != (s.r.w, s.r.h);
+                    let changed = live.sprite.draw != s.draw || resized;
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
@@ -790,16 +899,16 @@ impl Page {
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
-                    if fresh {
+                    if fresh || resized {
                         // It stands on the edge of the screen; the mark turns around its middle.
                         let ground = if s.draw.turns() { (0.5, 0.5) } else { edge.anchor() };
                         l.visual.SetCenterPoint(Vector3 { X: r.w * ground.0, Y: r.h * ground.1, Z: 0.0 })?;
                     }
-                    if fresh && s.magnify {
+                    if (fresh || resized) && s.magnify {
                         let ground = edge.anchor();
                         holder.SetCenterPoint(Vector3 { X: r.w * ground.0, Y: r.h * ground.1, Z: 0.0 })?;
                         if cx.st.cfg.bar.magnify && !cx.motion.reduced {
-                            cx.lens.attach(&holder.cast()?, 92.0 * k, cx.st.cfg.bar.grows(), edge.upright())?;
+                            cx.lens.attach(&holder.cast()?, 92.0 * k * views::bar::zoom(cx.st), cx.st.cfg.bar.grows(), edge.upright())?;
                         }
                     }
                     if self.held.as_deref() != Some(&s.key) {
@@ -923,6 +1032,8 @@ impl Page {
     pub fn drag_icon(&self, cx: &Cx, tile: &smooth_core::start::Tile) -> Result<DragIcon> {
         let layer = cx.gfx.layer()?;
         layer.paint(DRAG_SIZE, DRAG_SIZE, cx.scale, |p| views::start::drag_icon(&Ui::new(p, cx.st, cx.ctx), tile))?;
+        let centre = DRAG_SIZE * cx.scale / 2.0;
+        layer.visual.SetCenterPoint(Vector3 { X: centre, Y: centre, Z: 0.0 })?;
         layer.visual.SetOpacity(0.85)?;
         self.above.Children()?.InsertAtTop(&layer.visual)?;
         Ok(DragIcon { host: self.above.clone(), layer })
@@ -947,13 +1058,17 @@ impl Page {
         }
         self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
     }
+    /// Scrolling a drag ends at the extra row, not at the end of All apps.
+    pub fn pin_scroll(&self, x: f32, y: f32) -> Option<f32> {
+        let b = self.body.as_ref().filter(|b| !b.out.pin_cells.is_empty() && b.area.contains(x, y))?;
+        let end = b.out.pin_landing.map_or(b.total, |(_, end)| end.min(b.total));
+        pin_step(y - b.area.y, b.area.h, b.scroll, end)
+    }
     /// Grid position including the gutters, in the same coordinates as the painted cells.
     pub fn pin_cell(&self, x: f32, y: f32) -> Option<Zone> {
         let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
         let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
-        let (i, r) = b.out.pin_cells.iter().enumerate().find(|(_, r)| r.contains(x, y))?;
-        let along = (x - r.x) / r.w;
-        Some(Zone::at(i, if b.rtl { 1.0 - along } else { along }, (y - r.y) / r.h))
+        pin_zone(&b.out, b.area.w, b.rtl, x, y)
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -1003,6 +1118,10 @@ impl Page {
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
+        let pin = p.and_then(|p| self.spot(p)).filter(|s| matches!(s.act, Act::StartTile(_))).map(|s| s.r);
+        if let Some(b) = &mut self.body {
+            b.show_corner(cx, pin, time)?;
+        }
         // Within a list the highlight slides, across the page it does not.
         let near = |f: &Frame, r: Rect| spring.filter(|_| f.seen().is_some_and(|a| hover_neighbors(a, r)));
         match glow {
@@ -1202,8 +1321,10 @@ impl Surface {
         let body = self.page.body.as_ref()?;
         let index = body.out.spots.iter().position(|s| matches!(s.act, Act::StartTile(Tile::Folder(f)) if f == id))?;
         let at = Place::Body(index);
-        let icon = views::start::tile_icon(self.page.place(at)?);
-        self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::FOLDER_RADIUS * scale })
+        let spot = self.page.place(at)?;
+        let factor = (spot.h + 8.0) / body.out.pin_side;
+        let icon = views::start::tile_icon(spot, factor);
+        self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::FOLDER_RADIUS * factor * scale })
     }
     pub fn unfold(&self, cx: &Cx, icon: Option<Shape>) -> Result<()> {
         if self.glass.leaving() {
@@ -1312,6 +1433,54 @@ impl Surface {
     }
 }
 
+/// Ease into the scroll as the pointer approaches an edge. A short list, a
+/// hard stop or a pointer in the middle must not keep the timer running.
+fn pin_step(y: f32, height: f32, scroll: f32, end: f32) -> Option<f32> {
+    let band = 36.0f32.min(height / 3.0);
+    let distance = y.min(height - y);
+    if distance < 0.0 || distance >= band {
+        return None;
+    }
+    let speed = 1.0 + 9.0 * (1.0 - distance / band).powi(2);
+    let step = if y < band { -speed.min(scroll) } else { speed.min((end - height - scroll).max(0.0)) };
+    (step != 0.0).then_some(step)
+}
+
+/// Rectangles are already mirrored by Ui; turn the pointer into a logical
+/// column only when it is over an empty slot.
+fn pin_zone(out: &Out, width: f32, rtl: bool, x: f32, y: f32) -> Option<Zone> {
+    let cells = &out.pin_cells;
+    let first = cells.first()?;
+    let along = if rtl { width - x } else { x };
+    let column = ((along / out.pin_side).floor() as usize).min(((width / out.pin_side).round() as usize).saturating_sub(1));
+    if out.pin_landing.is_some_and(|(top, bottom)| (top..bottom).contains(&y)) {
+        return Some(Zone::Below(column));
+    }
+    for &i in &out.pin_breaks {
+        let r = cells[i];
+        let leading_edge = if rtl { width - r.right() } else { r.x };
+        if (r.y..r.bottom()).contains(&y) && along < leading_edge + 0.24 * r.w {
+            return Some(Zone::Leading(i, column));
+        }
+    }
+    if let Some((i, r)) = cells.iter().enumerate().find(|(_, r)| r.contains(x, y)) {
+        if out.pin_gap == Some(i) {
+            return Some(Zone::Over(i));
+        }
+        let fraction = (x - r.x) / r.w;
+        return Some(Zone::at(i, if rtl { 1.0 - fraction } else { fraction }, (y - r.y) / r.h));
+    }
+    // A user can move the sole pin back into the empty first row.
+    if y < first.y {
+        return (y >= views::start::HEADER && out.pin_landing.is_some()).then_some(Zone::Between(0));
+    }
+    if !cells.iter().any(|r| r.bottom() > y) {
+        return None;
+    }
+    let edge = cells.iter().position(|r| r.y > y || (r.bottom() > y && if rtl { r.right() < x } else { r.x > x })).unwrap_or(cells.len());
+    Some(Zone::Between(edge))
+}
+
 fn hover_neighbors(a: Rect, r: Rect) -> bool {
     // Rounding both edges in px can give equal logical slots widths one pixel apart.
     let dx = (a.cx() - r.cx()).abs();
@@ -1322,6 +1491,96 @@ fn hover_neighbors(a: Rect, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_drop_zones_cover_manual_rows_in_both_directions() {
+        let mut out = Out { pin_cells: vec![rect(200., 140., 150., 150.)], pin_side: 100., pin_landing: Some((290., 390.)), pin_breaks: vec![0], ..Default::default() };
+        for rtl in [false, true] {
+            let x = |p: f32| if rtl { 600. - p } else { p };
+            let at = |a, b| pin_zone(&out, 600., rtl, x(a), b);
+            assert_eq!(at(250., 70.), Some(Zone::Between(0)));
+            assert_eq!(at(110., 180.), Some(Zone::Leading(0, 1)));
+            assert_eq!(at(270., 180.), Some(Zone::Over(0)));
+            assert_eq!(at(360., 180.), Some(Zone::Between(1)));
+            assert_eq!(at(510., 310.), Some(Zone::Below(5)));
+            assert_eq!(at(510., 410.), None);
+            out.pin_cells[0] = out.pin_cells[0].mirror(600.);
+        }
+    }
+    #[test]
+    fn start_drag_reaches_the_last_row_and_stops() {
+        let step = |y, scroll| pin_step(y, 400.0, scroll, 700.0);
+        assert_eq!(step(200.0, 100.0), None);
+        assert_eq!(step(0.0, 0.0), None);
+        assert_eq!(step(399.0, 300.0), None);
+        assert_eq!(step(399.0, 350.0), None);
+        assert_eq!(pin_step(399.0, 400.0, 0.0, 300.0), None);
+        assert!(step(399.0, 0.0) > step(370.0, 0.0));
+        assert_eq!(step(1.0, 2.5), Some(-2.5));
+        assert_eq!(step(399.0, 298.0), Some(2.0));
+    }
+    #[test]
+    #[ignore = "requires a Windows composition desktop"]
+    fn start_tiles_animate_through_reflow() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        // Exercise the same layers as a real panel without creating a visible window.
+        let _queue = unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED)?;
+            CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+        };
+        let gfx = Gfx::new()?;
+        let lens = Lens::new(&gfx)?;
+        let glass = Glass::new(&gfx, (1920.0, 1080.0))?;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.taskbar_pins = (0..35).map(|i| format!("Pin {i}")).collect();
+        let tile = Tile::App("Pin 0".into());
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1536.0, h: 864.0 };
+        let at = views::start::middle(&st, ctx, views::start::size(&st, ctx));
+        let cx = Cx { gfx: &gfx, st: &st, motion: Motion::default(), ctx, scale: 1.25, lens: &lens };
+        let mut page = Page::new(&cx, &glass)?;
+        page.paint(&cx, &glass, &What::Start, at, false)?;
+        let first = page.place(Place::Body(0)).unwrap();
+        let layer = page.body.as_ref().unwrap().pins[&tile].0.visual.clone();
+        page.hover(&cx, Some(Place::Body(0)))?;
+        assert!(page.body.as_ref().unwrap().corner.is_some());
+        page.hover(&cx, None)?;
+
+        st.pin_resize = Some((tile.clone(), smooth_core::start::Size::Large));
+        let cx = Cx { gfx: &gfx, st: &st, motion: Motion::default(), ctx, scale: 1.25, lens: &lens };
+        page.paint(&cx, &glass, &What::Start, at, false)?;
+        let grown = page.place(Place::Body(0)).unwrap();
+        assert_eq!(page.body.as_ref().unwrap().pins[&tile].0.visual, layer);
+        assert_eq!(grown.h + 8.0, (first.h + 8.0) * 1.75);
+        assert_eq!(grown.w, grown.h);
+        assert_eq!(page.hit(grown.cx(), grown.cy()), Some(Place::Body(0)));
+        assert_eq!(page.pin_cell(grown.cx(), grown.cy()), Some(Zone::Over(0)));
+        page.body.as_mut().unwrap().go(&cx, &What::Start, 100.0, None)?;
+        let after = page.place(Place::Body(0)).unwrap();
+        assert_eq!(after.y, grown.y - 100.0);
+        // A stationary pointer reaches the landing row even with more pins
+        // than fit on screen. Both ends must disarm the repeating scroll.
+        st.pin_resize = None;
+        st.pin_drag = smooth_core::start::Drag::new(&st.start_pins(), None, &tile);
+        let cx = Cx { gfx: &gfx, st: &st, motion: Motion::default(), ctx, scale: 1.25, lens: &lens };
+        page.paint(&cx, &glass, &What::Start, at, false)?;
+        let area = page.body.as_ref().unwrap().area;
+        let x = area.x + 24.0;
+        let bottom = area.bottom() - 3.0;
+        for y in [bottom, area.y + 3.0] {
+            for _ in 0..100 {
+                let Some(step) = page.pin_scroll(x, y) else { break };
+                page.finger(&cx, &What::Start, Some((x, y)), Pull::By(step))?;
+            }
+            assert_eq!(page.pin_scroll(x, y), None);
+            if y == bottom {
+                assert_eq!(page.pin_cell(x, y), Some(Zone::Below(0)));
+            } else {
+                assert_eq!(page.body.as_ref().unwrap().scroll, 0.0);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn tray_hover_slides_in_both_directions_at_110_dpi() {
         let [a, b, c] = [5.0, 37.0, 69.0].map(|x| px(rect(x, 0.0, 32.0, 32.0), 110.0 / 96.0));

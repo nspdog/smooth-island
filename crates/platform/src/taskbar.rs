@@ -375,6 +375,22 @@ pub fn work_area(monitor: isize) -> Option<(i32, i32, i32, i32)> {
     })
 }
 
+/// Retain the first geometry across a burst of wheel steps until Explorer is calm.
+#[derive(Default)]
+pub struct DockResize {
+    edges: Vec<(isize, Edge)>,
+    windows: Vec<crate::wins::Maximised>,
+}
+
+impl DockResize {
+    pub fn begin(&mut self, edges: Vec<(isize, Edge)>) {
+        if edges != self.edges {
+            self.windows = if edges.is_empty() { Vec::new() } else { crate::wins::Maximised::snapshot() };
+            self.edges = edges;
+        }
+    }
+}
+
 /// The room for windows on every screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rooms(Vec<(isize, Sides)>);
@@ -382,11 +398,53 @@ impl Rooms {
     pub fn now() -> Rooms {
         Rooms(crate::util::monitors().iter().filter_map(|m| work_area(m.id).map(|(l, t, r, b)| (m.id, [l, t, r, b]))).collect())
     }
+    /// A dock resize changes the boundary for *future* placement. Adopt it as our
+    /// baseline without asking windows already on that screen to fit it.
+    /// Other edges, other screens, and later changes still follow as usual.
+    fn changes(&self, next: &Self, resized: &[(isize, Edge)]) -> Vec<(isize, Sides, Sides)> {
+        next.0
+            .iter()
+            .filter_map(|&(id, new)| {
+                let old = self.0.iter().find(|x| x.0 == id)?.1;
+                if old == new {
+                    return None;
+                }
+                if let Some((_, edge)) = resized.iter().find(|x| x.0 == id) {
+                    let i = match edge {
+                        Edge::Left => 0,
+                        Edge::Top => 1,
+                        Edge::Right => 2,
+                        Edge::Bottom => 3,
+                    };
+                    let mut dock_only = old;
+                    dock_only[i] = new[i];
+                    if dock_only == new {
+                        return None;
+                    }
+                }
+                Some((id, old, new))
+            })
+            .collect()
+    }
     /// Take what is maximised along to the room there is now.
     pub fn follow(&mut self) {
-        let old = std::mem::replace(self, Rooms::now());
-        let was = |m: isize| old.0.iter().find(|x| x.0 == m);
-        crate::wins::follow(&self.0.iter().filter_map(|(m, new)| Some((*m, was(*m)?.1, *new))).collect::<Vec<_>>());
+        self.follow_except(DockResize::default());
+    }
+    /// Remember all changes but leave existing windows alone on resized dock edges.
+    pub fn follow_except(&mut self, resized: DockResize) {
+        let next = Rooms::now();
+        let changes = self.changes(&next, &resized.edges);
+        if !resized.windows.is_empty() {
+            let mut dock = self.changes(&next, &[]);
+            dock.retain(|d| !changes.iter().any(|c| c.0 == d.0));
+            for window in resized.windows {
+                window.keep(&dock);
+            }
+        }
+        *self = next;
+        if !changes.is_empty() {
+            crate::wins::follow(&changes);
+        }
     }
     /// The same at the end, when nobody is there any more to tell when the room has changed.
     pub fn follow_soon(mut self) {
@@ -507,6 +565,30 @@ mod tests {
                 assert!(alpha(h).is_none_or(|a| a == 255) && GetPropW(h, CLEAR).is_invalid());
                 DestroyWindow(h).unwrap();
             }
+        }
+    }
+    #[test]
+    fn resizing_the_dock_does_not_move_open_windows() {
+        // A second display to the left, above the primary. The depths are in
+        // physical pixels; a different DPI on each display needs no conversion.
+        let primary = [0, 0, 1920, 1020];
+        let changed = [0, 0, 1920, 990];
+        let monitor = [-2560, -180, 0, 1260];
+        for (index, edge) in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom].into_iter().enumerate() {
+            let side = |depth: i32| {
+                let mut area = monitor;
+                area[index] += if index < 2 { depth } else { -depth };
+                area
+            };
+            let before = Rooms(vec![(1, primary), (2, side(80))]);
+            let after = Rooms(vec![(2, side(120)), (1, changed)]);
+            assert!(before.changes(&after, &[(2, edge), (1, Edge::Bottom)]).is_empty());
+            assert!(after.changes(&before, &[(2, edge), (1, Edge::Bottom)]).is_empty());
+            assert_eq!(before.changes(&after, &[(2, edge)]), [(1, primary, changed)]);
+            assert!(after.changes(&after, &[]).is_empty());
+            assert_eq!(after.changes(&before, &[]).len(), 2);
+            let other = if edge.upright() { Edge::Bottom } else { Edge::Right };
+            assert_eq!(before.changes(&after, &[(2, other)]).len(), 2);
         }
     }
     #[test]

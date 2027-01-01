@@ -667,6 +667,19 @@ impl<'a> Painter<'a> {
         let to = r(self.at(a).center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
+    /// Paint at a local scale, preserving the pixel bounds and origin. Unlike scaling
+    /// the composited bitmap this keeps text sharp at fractional display scales.
+    pub fn scaled<T>(&mut self, zoom: f32, draw: impl FnOnce(&mut Painter) -> T) -> T {
+        let k = self.scale * zoom;
+        let base = Matrix3x2 { M11: k, M22: k, ..self.base };
+        let mut p = Painter::new(self.dc, self.gfx, base, k, (self.size.0 / zoom, self.size.1 / zoom));
+        p.seen = self.seen.scale(zoom.recip());
+        p.mirrored = self.mirrored;
+        let value = draw(&mut p);
+        drop(p);
+        unsafe { self.dc.SetTransform(&self.base) }
+        value
+    }
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
         let r = self.at(r);

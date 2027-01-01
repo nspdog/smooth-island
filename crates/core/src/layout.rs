@@ -80,6 +80,14 @@ pub fn follow_room(window: Sides, old: Sides, new: Sides, most: i32) -> Option<S
     (old != new && least >= 0 && largest <= most && largest - least <= 2).then(|| std::array::from_fn(|i| window[i] + new[i] - old[i]))
 }
 
+/// Windows may itself move a maximised window after an app-bar resize.
+/// Only undo an exact fit to the new room, with the three untouched edges
+/// still at their original positions. A previous resize may already have
+/// left the fourth edge outside the old work area.
+pub fn pulled_to_dock(before: Sides, now: Sides, old: Sides, new: Sides, most: i32) -> bool {
+    before != now && (0..4).filter(|&i| old[i] != new[i]).count() == 1 && (0..4).all(|i| old[i] != new[i] || before[i] == now[i]) && follow_room(now, new, old, most).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item<K> {
     pub kind: K,
@@ -302,6 +310,21 @@ mod tests {
         assert_eq!(follow_room([100, 100, 900, 700], taskbar, all, 20), None);
         assert_eq!(follow_room([-8, -8, 1288, 1400], taskbar, all, 20), None);
         assert_eq!(follow_room([-8, -8, 2568, 1400], taskbar, taskbar, 20), None);
+    }
+
+    #[test]
+    fn only_a_system_fit_to_the_new_dock_edge_is_reversed() {
+        let old = [-1920, 0, 0, 1020];
+        let new = [-1920, 0, 0, 990];
+        let before = [-1928, -8, 8, 1028];
+        let fitted = [-1928, -8, 8, 998];
+        assert!(pulled_to_dock(before, fitted, old, new, 20));
+        assert!(pulled_to_dock(before, fitted, [-1920, 0, 0, 1000], new, 20));
+        assert!(pulled_to_dock(fitted, before, new, old, 20));
+        assert!(!pulled_to_dock(before, before, old, new, 20));
+        assert!(!pulled_to_dock(before, [-1928, -8, 8, 970], old, new, 20));
+        assert!(!pulled_to_dock(before, [-1928, -8, -900, 998], old, new, 20));
+        assert!(!pulled_to_dock(before, fitted, [-1920, 80, 0, 1020], new, 20));
     }
     #[test]
     fn who_is_away_keeps_the_place() {

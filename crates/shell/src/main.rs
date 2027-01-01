@@ -2,6 +2,7 @@
 mod acts;
 mod app;
 mod ask;
+mod chats;
 mod clips;
 mod drop;
 mod guard;
@@ -14,6 +15,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod sites;
 mod start;
 mod state;
 mod surface;

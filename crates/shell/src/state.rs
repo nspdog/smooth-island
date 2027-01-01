@@ -175,6 +175,8 @@ pub enum Field {
     Calendar,
     /// A file or address with limits.
     Limits,
+    /// An unsent ChatGPT prompt. Never persisted.
+    Prompt,
     Name,
     /// What the pill says at rest.
     Words,
@@ -260,6 +262,7 @@ pub enum Act {
     Unpin(String),
     StartPin(String, bool),
     StartTile(Tile),
+    SizeTile(Tile, smooth_core::start::Size),
     EditFolder(u32),
     Ungroup(u32),
     /// Put an app into a folder, or into a new one together with another.
@@ -321,6 +324,9 @@ pub enum Act {
     TodoDone(usize),
     TodoDelete(usize),
     NoteOpen(u32),
+    Chat(String),
+    /// Click or dismiss the transient notification on the AI island.
+    ChatNotice(bool),
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(u32),
@@ -696,6 +702,8 @@ pub struct State {
     /// The sender whose notifications are all listed.
     pub unfolded: Option<String>,
     pub toast: Option<Toast>,
+    pub chats: Option<Vec<smooth_core::chats::Chat>>,
+    pub chat_notice: Option<crate::chats::Notice>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
@@ -707,6 +715,8 @@ pub struct State {
     pub song_until: Option<Instant>,
     /// Until then the pill of an upright bar lies down for what has begun, see `pill_news`.
     pub told_until: Option<Instant>,
+    /// A swipe hides the current presentation, leaving notifications and timers intact.
+    pub dismissed: Option<(isize, Instant, i8)>,
     /// The screen where a panel is open in the place an upright pill would lie down in.
     pub no_place: Cell<Option<isize>>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
@@ -753,6 +763,8 @@ pub struct State {
     /// The folders that are open in the list of all apps.
     pub open_folders: std::collections::BTreeSet<String>,
     pub pin_drag: Option<smooth_core::start::Drag>,
+    /// Resize preview. The configuration is changed only on release.
+    pub pin_resize: Option<(Tile, smooth_core::start::Size)>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
@@ -783,7 +795,7 @@ pub struct State {
     pub displays: Vec<Display>,
     /// The one the settings are changed for, if not for all of them.
     pub only: Option<String>,
-    /// Where the slider for the size is, until everything is that large.
+    /// Live dock size, before committing the new reservation to Windows.
     pub size: Option<f32>,
     /// The only screen that tells about the newest notification or code; none if all of them do.
     pub told_on: Option<isize>,
@@ -908,12 +920,15 @@ impl State {
             notes_denied: false,
             unfolded: None,
             toast: None,
+            chats: None,
+            chat_notice: None,
             code: None,
             shot: None,
             volume_until: None,
             louder: None,
             song_until: None,
             told_until: None,
+            dismissed: None,
             no_place: Cell::new(None),
             lyrics: None,
             light: None,
@@ -949,6 +964,7 @@ impl State {
             start_folder: None,
             open_folders: Default::default(),
             pin_drag: None,
+            pin_resize: None,
             clips: vec![],
             sort: Sort::All,
             selected: 0,
@@ -1150,6 +1166,9 @@ impl State {
         smooth_core::tasks::match_app("", &exe, &apps).map_or(exe, |i| self.apps[i].id.clone())
     }
     pub fn app_name(&self, id: &str) -> String {
+        if smooth_core::sites::is_site(id) {
+            return self.cfg.bar.sites.get(id).map_or_else(|| "Google Chrome".into(), |site| site.name.clone());
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
@@ -1332,7 +1351,7 @@ impl State {
             Pill::Shot
         } else if toast.is_some() {
             Pill::Toast
-        } else if self.tells(monitor) && self.code.as_ref().is_some_and(|c| c.until > now) {
+        } else if self.tells(monitor) && self.code_until().is_some_and(|t| t > now) {
             Pill::Code
         } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
             Pill::Media
@@ -1393,6 +1412,35 @@ impl State {
         let news = [self.told_until, self.song_until.filter(|_| what == Pill::Media)].into_iter().flatten().any(|t| t > now);
         let more = what != self.pill_rest() || news || self.keys.is_some_and(|k| k.monitor == monitor);
         self.cfg.bar.edge.upright() && what != Pill::Idle && more && self.no_place.get() != Some(monitor)
+    }
+    pub fn code_until(&self) -> Option<Instant> {
+        let c = self.code.as_ref()?;
+        let trim = crate::app::CODE.saturating_sub(Duration::from_secs(self.cfg.alerts.seconds as u64));
+        if c.copied || !self.cfg.pill.island {
+            Some(c.until)
+        } else {
+            c.until.checked_sub(trim)
+        }
+    }
+    /// The deadline identifies the presentation as well as deciding when it leaves.
+    /// A new event has its own deadline, so a swipe never mutes the next event.
+    pub fn island_until(&self, monitor: isize) -> Option<Instant> {
+        let until = match self.pill(monitor) {
+            Pill::Volume => self.volume_until,
+            Pill::Light => self.light.map(|l| l.1),
+            Pill::Keyboard => self.keyboard_until,
+            Pill::Hint => self.hint.as_ref().map(|h| h.until),
+            Pill::Shot => self.shot.map(|s| s.until),
+            Pill::Toast => self.toast.as_ref().map(|t| t.until),
+            Pill::Code => self.code_until(),
+            Pill::Media => self.song_until.max(self.told_until),
+            Pill::Timer | Pill::Next(..) | Pill::Agents => self.told_until,
+            Pill::Idle => None,
+        };
+        until.filter(|t| *t > Instant::now())
+    }
+    pub fn island_visible(&self, monitor: isize) -> bool {
+        self.island_until(monitor).is_some_and(|t| self.dismissed.is_none_or(|d| (d.0, d.1) != (monitor, t)))
     }
     /// Whether the pill stays off the bar, as it has nothing to say.
     pub fn pill_away(&self, monitor: isize) -> bool {
@@ -1695,6 +1743,24 @@ pub mod tests {
             source: Some(0),
             sources: 1,
         }
+    }
+    #[test]
+    fn background_music_needs_a_new_event_to_reveal_the_island() {
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.track = Some(track("player", true));
+        let end = Instant::now() + Duration::from_secs(8);
+        assert_eq!(st.pill(1), Pill::Media);
+        assert!(!st.island_visible(1));
+        assert_eq!(st.pill(2), Pill::Media);
+        assert!(!st.island_visible(2));
+        st.song_until = Some(end);
+        assert!(st.island_visible(1));
+        st.dismissed = Some((1, end, -1));
+        assert!(!st.island_visible(1));
+        assert!(st.island_visible(2));
+        st.volume_until = Some(end - Duration::from_secs(3));
+        assert!(st.island_visible(1));
     }
     #[test]
     fn the_pill_of_an_upright_bar_lies_down_only_to_tell() {

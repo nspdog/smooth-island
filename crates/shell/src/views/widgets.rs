@@ -2,6 +2,8 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::agents::Phase;
+use smooth_core::chats::Chat;
 use smooth_core::config::{Count, Island, Showing, Units};
 use smooth_core::date::{Date, DAY};
 use smooth_core::feeds::air_level;
@@ -21,7 +23,7 @@ pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 /// How many windows of an app stand next to each other: not so many that they cover the icon at an upright bar.
 fn abreast(st: &State, ctx: Ctx) -> usize {
     if st.cfg.bar.edge.upright() {
-        (((ctx.w - crate::layout::strip(st) - 36.0) / 236.0) as usize).clamp(1, 4)
+        (((ctx.w - crate::layout::max_strip(st) - 36.0) / 236.0) as usize).clamp(1, 4)
     } else {
         4
     }
@@ -38,11 +40,14 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (n.min(most) as f32 * 236.0 + 20.0, (n.div_ceil(most) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
-            Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
-            Island::Gpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + CARD + st.stats.gpus.len().saturating_sub(1) as f32 * LINE + 34.0 + TOP as f32 * 38.0).min(max)),
+            Island::Memory | Island::Cpu => (374.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0).min(max)),
+            Island::Gpu => (374.0, (PAD * 2.0 + 30.0 + 92.0 + CARD + st.stats.gpus.len().saturating_sub(1) as f32 * LINE + 34.0 + TOP as f32 * 38.0).min(max)),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) }).min(max)),
+            Island::Ai => {
+                let prompt = if st.chat_field() { COMPOSER + GAP } else { 0.0 };
+                (404.0, (PAD * 2.0 + 34.0 + prompt + limits_body(st)).min(max))
+            }
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -263,7 +268,10 @@ fn top(ui: &mut Ui, mut a: Rect, by: By) {
         let name = st.app_name(&p.exe);
         let act = super::menu::program(p);
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
-        let all = rect(a.x - 8.0, r.y, a.w + 16.0, r.h);
+        // Keep the command separate from the row. The second click confirms this
+        // exact snapshot of the process group, even if the ranking changed.
+        let stop = r.cut_right(34.0).center(30.0, 30.0);
+        let all = rect(a.x - 8.0, r.y, r.right() - a.x + 8.0, r.h);
         r.cut_left(10.0);
         let says = match by {
             By::Memory => bytes(p.memory),
@@ -276,6 +284,15 @@ fn top(ui: &mut Ui, mut a: Rect, by: By) {
         }
         ui.right(&says, r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&name, r, 13.0, 400, c.text);
+        if smooth_platform::stats::may_end(p) {
+            ui.p.circle(stop.cx(), stop.cy(), 10.0, c.track);
+            ui.p.icon(g::CLOSE, stop, 10.0, c.dim);
+            let button = ui.spot(stop, &super::menu::ending(st, p), 15.0, Act::Open(What::Menu(Menu::End(p.clone()))));
+            button.tip = Some(tr("End task").into());
+            button.detail = name;
+        } else {
+            ui.p.icon(g::LOCK, stop, 13.0, c.faint);
+        }
     }
 }
 
@@ -428,22 +445,140 @@ fn plans_height(st: &State) -> f32 {
     all.iter().sum::<f32>() + GAP * all.len().saturating_sub(1) as f32
 }
 
+const COMPOSER: f32 = 40.0;
+const CHAT_ROW: f32 = 33.0;
+const CHAT_HEAD: f32 = 25.0;
+
+/// Keep all the active threads and at most four recent ones. The same
+/// selection drives the drawing and the scrolling extent.
+fn chat_rows(st: &State, active: bool) -> impl Iterator<Item = &Chat> {
+    let rows = st.chats.iter().flatten().filter(move |c| (c.phase == Phase::Working) == active);
+    rows.take(if active { usize::MAX } else { 4 })
+}
+fn chat_height(st: &State, active: bool) -> f32 {
+    if !st.chat_field() {
+        return 0.0;
+    }
+    match chat_rows(st, active).count() {
+        0 => 0.0,
+        n => CHAT_HEAD + n as f32 * CHAT_ROW + GAP,
+    }
+}
+fn limits_body(st: &State) -> f32 {
+    let chats = chat_height(st, true) + chat_height(st, false);
+    let plans = plans_height(st);
+    chats
+        + if plans > 0.0 {
+            plans
+        } else if chats > 0.0 {
+            36.0
+        } else {
+            210.0
+        }
+}
+fn conversations(ui: &mut Ui, a: &mut Rect, active: bool) {
+    let (st, c) = (ui.st, ui.c);
+    if chat_height(st, active) == 0.0 {
+        return;
+    }
+    let heading = if active { tr("Active chats") } else { tr("Recent") };
+    ui.text(heading, a.cut_top(CHAT_HEAD).inset(5.0, 0.0), 12.5, 600, c.dim);
+    for chat in chat_rows(st, active) {
+        let row = a.cut_top(CHAT_ROW);
+        let mut r = row.inset(8.0, 0.0);
+        let icon = r.cut_left(18.0);
+        if active {
+            ui.p.circle(icon.cx(), icon.cy(), 7.0, c.accent.alpha(0.2));
+            ui.p.circle(icon.cx(), icon.cy(), 3.5, c.accent);
+        } else {
+            ui.p.icon(g::CLOCK, icon, 13.0, c.faint);
+        }
+        r.cut_left(7.0);
+        let age = utc(st).saturating_sub(chat.updated);
+        let when = if active || chat.phase == Phase::Failed {
+            doing(chat.phase).to_string()
+        } else if age < 60 {
+            tr("now").into()
+        } else {
+            span(age)
+        };
+        let w = (ui.p.measure(&when, 12.0, 400) + 4.0).min(r.w * 0.5);
+        ui.right(
+            &when,
+            r.cut_right(w),
+            12.0,
+            400,
+            if active {
+                c.accent
+            } else if chat.phase == Phase::Failed {
+                c.warn
+            } else {
+                c.faint
+            },
+        );
+        r.cut_right(10.0);
+        let name = if chat.name.is_empty() { "ChatGPT" } else { &chat.name };
+        ui.text(name, r, 13.0, 400, c.text);
+        let cut = ui.p.measure(name, 13.0, 400) > r.w;
+        let spot = ui.spot(row, name, 10.0, Act::Chat(chat.id.clone()));
+        spot.detail = when;
+        spot.tip = cut.then(|| name.to_string());
+    }
+    a.cut_top(GAP);
+}
+fn composer(ui: &mut Ui, mut r: Rect) {
+    let send = r.cut_right(COMPOSER);
+    r.cut_right(7.0);
+    let label = tr("New chat in ChatGPT");
+    ui.field(r, Field::Prompt, label, Some(g::EDIT), 13.0);
+    let ready = ui.st.drafts.get(&Field::Prompt).is_some_and(|t| !t.text.trim().is_empty() && !t.composing());
+    if ready {
+        ui.p.fill(send, 14.0, ui.c.accent);
+        ui.center("↑", send, 18.0, 600, ui.c.on_accent);
+        let b = ui.spot(send, label, 14.0, Act::Submit(Field::Prompt));
+        b.tip = Some(tr("Open with {}").replace("{}", "ChatGPT"));
+    } else {
+        ui.plate(send, 14.0, ui.c.well);
+        ui.center("↑", send, 18.0, 600, ui.c.faint);
+    }
+}
+
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
-    let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
-    let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
-    title(ui, &mut a, tr("AI limits"), "");
+    if let Some(n) = st.chat_notice(ui.ctx.monitor).filter(|_| !st.cfg.bar.floats()) {
+        // The unfolded island keeps its input, caret and scroll position.
+        // Only its title changes, leaving the draft exactly under the pointer.
+        let mut h = a.cut_top(30.0).offset(0.0, -3.0);
+        h.cut_right(30.0);
+        let close = h.cut_right(28.0);
+        ui.icon_button(close.center(26.0, 26.0), g::CLOSE, tr("Dismiss"), Act::ChatNotice(false));
+        ui.spot(h, &pair(&n.title, &n.body), 10.0, Act::ChatNotice(true));
+        super::marks::draw(ui.p, "ChatGPT", h.cut_left(26.0).center(21.0, 21.0), ui.c.text);
+        h.cut_left(8.0);
+        ui.text(if n.title.is_empty() { "ChatGPT" } else { &n.title }, h.cut_top(16.0), 12.5, 600, ui.c.text);
+        ui.text(&n.body, h, 11.5, 400, ui.c.dim);
+    } else if st.chat_field() && plans(st).next().is_none() {
+        title(ui, &mut a, tr("ChatGPT chats"), "");
+    } else {
+        let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
+        let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
+        ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
+        title(ui, &mut a, tr("AI limits"), "");
+    }
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
-    if plans(st).next().is_none() {
+    if st.chat_field() {
+        composer(ui, a.cut_top(COMPOSER));
+        a.cut_top(GAP);
+    }
+    if plans(st).next().is_none() && chat_height(st, true) + chat_height(st, false) == 0.0 {
         let foot = a.cut_bottom(36.0);
         ui.empty(a, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
         ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
         return;
     }
-    ui.out.body = Some((a, plans_height(st)));
+    ui.out.body = Some((a, limits_body(st)));
 }
 /// The card of a service, with its icon. What is left of its first line, and what is below.
 fn service(ui: &mut Ui, r: Rect, maker: &str) -> (Rect, Rect) {
@@ -751,6 +886,12 @@ pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
+        conversations(ui, &mut a, true);
+        conversations(ui, &mut a, false);
+        if plans(st).next().is_none() {
+            ui.button(a.cut_top(36.0), None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
+            return;
+        }
         if st.cfg.ai.grouped {
             for g in groups(st) {
                 group(ui, a.cut_top(group_height(&g)), &g);
@@ -794,6 +935,94 @@ mod tests {
     use smooth_core::feeds::{Day, Sky, Weather};
 
     #[test]
+    fn chats_keep_the_prompt_outside_the_scroll_and_only_send_finished_text() {
+        use smooth_core::edit::{Preedit, TextBox};
+        let easel = Easel::new();
+        let mut st = example();
+        let panel = What::Widget(Island::Ai);
+        let ctx = Ctx { apps: 4, monitor: 1, w: 768.0, h: 460.0 };
+        let prompt = |st: &State| easel.draw(st, ctx, size(st, ctx, &panel), |ui| draw(ui, &panel));
+        let can_send = |st: &State| prompt(st).spots.iter().any(|s| matches!(s.act, Act::Submit(Field::Prompt)));
+        st.chats =
+            Some((0..10).map(|i| Chat { id: i.to_string(), turn: i.to_string(), name: "Example".into(), updated: utc(&st), phase: if i == 2 { Phase::Working } else { Phase::Done } }).collect());
+        st.accounts.push(Plan { id: "codex".into(), windows: vec![Window::default(); 2], ..Default::default() });
+        st.field = Some(Field::Prompt);
+        assert!(!can_send(&st));
+        st.drafts.insert(Field::Prompt, TextBox::new("   "));
+        assert!(!can_send(&st));
+        st.drafts.insert(Field::Prompt, TextBox::new("Привет!"));
+        assert!(can_send(&st));
+        st.drafts.get_mut(&Field::Prompt).unwrap().preedit = Some(Preedit { text: "に".into(), cursor: 1 });
+        assert!(!can_send(&st));
+        let out = prompt(&st);
+        let (window, tall) = out.body.unwrap();
+        assert!(window.h < tall && out.caret.unwrap().bottom() <= window.y);
+        let rows = easel.draw(&st, ctx, (window.w, tall), |ui| body(ui, &panel));
+        let ids = rows
+            .spots
+            .iter()
+            .filter_map(|s| match &s.act {
+                Act::Chat(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["2", "0", "1", "3", "4"]);
+        st.cfg.ai.chats = false;
+        assert!(prompt(&st).edits.is_empty());
+        assert_eq!(limits_body(&st), plans_height(&st));
+    }
+
+    #[test]
+    fn chats_work_without_a_single_plan_or_a_display_name() {
+        let easel = Easel::new();
+        let mut st = example();
+        let panel = What::Widget(Island::Ai);
+        let ctx = Ctx { apps: 4, monitor: 1, w: 1366.0, h: 768.0 };
+        assert!(st.accounts.is_empty());
+        st.chats = Some(vec![Chat { id: "local".into(), name: String::new(), updated: utc(&st), turn: "1".into(), phase: Phase::Working }]);
+        let out = easel.draw(&st, ctx, size(&st, ctx, &panel), |ui| draw(ui, &panel));
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Field(Field::Prompt))));
+        let (window, tall) = out.body.unwrap();
+        assert_eq!(tall, window.h);
+        let rows = easel.draw(&st, ctx, (window.w, tall), |ui| body(ui, &panel));
+        assert!(rows.spots.iter().any(|s| matches!(s.act, Act::Chat(_)) && s.label == "ChatGPT"));
+        assert!(rows.spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::Ai))) && s.r.bottom() <= tall));
+        st.chats = Some(vec![]);
+        let empty = easel.draw(&st, ctx, size(&st, ctx, &panel), |ui| draw(ui, &panel));
+        assert!(empty.spots.iter().any(|s| matches!(s.act, Act::Field(Field::Prompt))));
+        assert!(empty.spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::Ai)))));
+    }
+
+    #[test]
+    fn chats_notification_animates_only_on_its_screen() {
+        let easel = Easel::new();
+        let mut st = example();
+        let button = What::Island(Island::Ai);
+        let initial = crate::views::key(&st, &button, 1);
+        let note = smooth_platform::notify::Note {
+            id: 47,
+            title: "ChatGPT".into(),
+            body: "Ready".into(),
+            app: "ChatGPT".into(),
+            aumid: smooth_platform::chats::APP.into(),
+            at: 101,
+            face: None,
+            click: None,
+            source: None,
+            tray: None,
+            asks: false,
+        };
+        st.chat_notice = Some(crate::chats::Notice { monitor: Some(1), note });
+        for (monitor, change) in [(1, crate::views::Change::Content), (2, crate::views::Change::InPlace)] {
+            let ctx = Ctx { apps: 4, monitor, w: 1440.0, h: 900.0 };
+            assert_eq!(crate::views::change(&initial, &crate::views::key(&st, &button, monitor)), change);
+            let out = easel.draw(&st, ctx, (260.0, 40.0), |ui| super::super::bar::draw(ui, Island::Ai));
+            assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::ChatNotice(true))), monitor == 1);
+            assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::ChatNotice(false))), monitor == 1);
+        }
+    }
+
+    #[test]
     fn limits_fit_the_last_warning_and_scroll_only_at_the_screen_edge() {
         let mut st = example();
         let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
@@ -810,6 +1039,31 @@ mod tests {
         st.cfg.ai.accounts.insert("5".into(), Showing::Hidden);
         assert_eq!(plans(&st).count(), 4);
         assert_eq!(size(&st, ctx, &panel).1, PAD * 2.0 + 34.0 + plans_height(&st));
+    }
+
+    #[test]
+    fn each_end_button_confirms_its_own_program_and_excludes_the_shell() {
+        let easel = Easel::new();
+        let mut st = example();
+        let ctx = crate::ui::tests::screen(1080.0);
+        st.top = [r"C:\Windows\explorer.exe", r"C:\Apps\Alpha.exe", r"C:\Apps\Beta.exe"].map(|p| smooth_platform::stats::Process { exe: p.into(), window: true, ..Default::default() }).to_vec();
+        st.stats.gpus.push(Gpu::default());
+        for kind in [Island::Memory, Island::Cpu, Island::Gpu] {
+            let panel = What::Widget(kind);
+            let out = easel.draw(&st, ctx, size(&st, ctx, &panel), |ui| draw(ui, &panel));
+            let commands: Vec<_> = out
+                .spots
+                .iter()
+                .filter_map(|s| match &s.act {
+                    Act::Open(What::Menu(Menu::End(p))) => {
+                        assert!(out.spots.iter().all(|row| !matches!(row.act, Act::Open(What::Menu(Menu::Program(_)))) || !row.r.contains(s.r.cx(), s.r.cy())));
+                        Some(p.exe.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(commands, [r"C:\Apps\Alpha.exe", r"C:\Apps\Beta.exe"], "{kind:?}");
+        }
     }
 
     #[test]

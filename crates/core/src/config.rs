@@ -2,6 +2,7 @@
 use crate::agents::Maker;
 use crate::color::Color;
 use crate::feeds::Town;
+use crate::start::{RowStart, Size as PinSize, StartPins, Tile as StartTile};
 use crate::stash::Stash;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -409,7 +410,7 @@ pub struct General {
     /// `auto`, or the code of one of the languages in `i18n`.
     pub language: String,
     pub name: String,
-    /// Of everything Smooth shows, in per cent.
+    /// Dock size in per cent. Panels and the floating island use the monitor's own DPI.
     #[serde(deserialize_with = "percent")]
     pub size: f32,
     pub replace_taskbar: bool,
@@ -544,9 +545,16 @@ pub struct Bar {
     pub icons: BTreeMap<String, String>,
     /// The profiles of browsers among the pins and `hidden_apps`, for when they have no window to ask.
     pub profiles: BTreeMap<String, Profile>,
+    /// Chrome pages, keyed by their button id. Full addresses are sealed by the platform.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sites: BTreeMap<String, crate::sites::Site>,
     /// Start follows the bar until its first edit.
     pub start_button: StartButton,
     pub start_pins: Option<crate::start::StartPins>,
+    /// Reuse the old large-tile identity list as the new maximum (175%).
+    pub start_large: Vec<StartTile>,
+    pub start_medium: Vec<StartTile>,
+    pub start_rows: Vec<RowStart>,
     /// Persistent notification icon identities, in the order they were pinned: `guid:…`, or what `tray_key` says.
     pub tray_pins: Vec<String>,
     /// The others the way somebody has put them. New ones come last.
@@ -573,6 +581,55 @@ pub struct OnScreen {
 }
 
 impl Bar {
+    pub fn pin_size(&self, tile: &StartTile) -> PinSize {
+        if self.start_large.contains(tile) {
+            PinSize::Large
+        } else if self.start_medium.contains(tile) {
+            PinSize::Medium
+        } else {
+            PinSize::Normal
+        }
+    }
+
+    pub fn size_pin(&mut self, tile: StartTile, size: PinSize) {
+        self.start_large.retain(|t| *t != tile);
+        self.start_medium.retain(|t| *t != tile);
+        match size {
+            PinSize::Normal => {}
+            PinSize::Medium => self.start_medium.push(tile),
+            PinSize::Large => self.start_large.push(tile),
+        }
+    }
+
+    /// Keep a manual break attached to its destination through grouping,
+    /// dissolution and ungrouping. Children retain their own size preferences.
+    pub fn replace_start_pins(&mut self, pins: StartPins) {
+        if let Some(old) = &self.start_pins {
+            let tiles = pins.tiles(None).unwrap_or_default();
+            for row in &mut self.start_rows {
+                if tiles.contains(&row.tile) {
+                    continue;
+                }
+                let replacement = match &row.tile {
+                    StartTile::App(app) => pins.folders().find(|f| f.apps.first() == Some(app) && old.folder(f.id).is_none()).map(|f| StartTile::Folder(f.id)),
+                    StartTile::Folder(id) => old.folder(*id).and_then(|f| tiles.iter().find(|tile| matches!(tile, StartTile::App(a) if f.apps.contains(a))).cloned()),
+                };
+                if let Some(tile) = replacement {
+                    row.tile = tile;
+                }
+            }
+        }
+        self.start_pins = Some(pins);
+    }
+
+    pub fn apply_row(&mut self, edit: crate::start::RowEdit) {
+        let crate::start::RowEdit { tile, column, replaces } = edit;
+        self.start_rows.retain(|r| r.tile != tile && Some(&r.tile) != replaces.as_ref());
+        if let Some(column) = column {
+            self.start_rows.push(RowStart { tile, column });
+        }
+    }
+
     pub const ALL_DRIVES: &'static str = "all";
     /// The drives the disk island is about. One that is not there may come back; until then it is the first.
     pub fn drives<'a, T>(&self, all: &'a [T], letter: impl Fn(&T) -> char) -> &'a [T] {
@@ -759,6 +816,7 @@ impl Bar {
         self.screens.retain(|_, s| *s != OnScreen::default());
         let (pins, hidden, start) = (&self.pins, &self.hidden_apps, &self.start_pins);
         self.profiles.retain(|id, _| pins.iter().flatten().chain(hidden).any(|p| p == id) || start.as_ref().is_some_and(|s| s.contains(id)));
+        self.sites.retain(|id, _| crate::sites::cache_key(id).is_some() && (pins.iter().flatten().chain(hidden).any(|p| p == id) || start.as_ref().is_some_and(|s| s.contains(id))));
         for keys in [&mut self.tray_pins, &mut self.tray_order, &mut self.tray_hidden] {
             let mut seen = std::collections::HashSet::new();
             *keys = keys.iter().map(|k| lasting(k)).filter(|k| seen.insert(k.clone())).collect();
@@ -884,6 +942,8 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PillCfg {
+    /// Keep the pill off the dock. Only a shortcut or a new event brings it down.
+    pub island: bool,
     pub at_rest: AtRest,
     /// For `AtRest::Words`. Empty: the greeting.
     pub words: String,
@@ -1058,6 +1118,8 @@ pub struct Ai {
     /// Read what the Claude app and Claude Code tell.
     pub claude: bool,
     pub codex: bool,
+    /// Local ChatGPT desktop thread names and progress, shown with the limits.
+    pub chats: bool,
     /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
     pub ask_claude: bool,
     pub ask_codex: bool,
@@ -1080,7 +1142,20 @@ pub struct Ai {
 impl General {
     pub const SIZE_MIN: f32 = 70.0;
     pub const SIZE_MAX: f32 = 150.0;
-    /// The size for a place on the slider. It moves in steps, so that a whole number is easy to hit.
+    /// Travel between the two end stops, also for sizes read from an older config.
+    pub fn size_fraction(size: f32) -> f32 {
+        ((size - Self::SIZE_MIN) / (Self::SIZE_MAX - Self::SIZE_MIN)).clamp(0.0, 1.0)
+    }
+    /// Drag in logical pixels relative to the original dock. Keep the 5% steps
+    /// of the settings slider, including for old 88% and 114% presets.
+    pub fn dragged_size(size: f32, delta: f32, depth: f32) -> f32 {
+        if delta.abs() < 4.0 {
+            return size;
+        }
+        // There may be only a few pixels between the grip and the edge.
+        let rate = if delta < 0.0 { ((size - Self::SIZE_MIN) / (depth - 1.5).max(1.0)).max(0.6) } else { 0.6 };
+        Self::size_at(Self::size_fraction(size + delta * rate))
+    }
     pub fn size_at(v: f32) -> f32 {
         ((Self::SIZE_MIN + (Self::SIZE_MAX - Self::SIZE_MIN) * v) / 5.0).round() * 5.0
     }
@@ -1178,7 +1253,11 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_button: StartButton::Smooth,
             profiles: BTreeMap::new(),
+            sites: BTreeMap::new(),
             start_pins: None,
+            start_large: vec![],
+            start_medium: vec![],
+            start_rows: vec![],
             tray_pins: vec![],
             tray_order: vec![],
             by_tray: vec![],
@@ -1216,7 +1295,7 @@ impl Default for Status {
 }
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
+        Self { island: true, at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
     }
 }
 impl Default for Home {
@@ -1250,7 +1329,7 @@ impl Default for SearchCfg {
             files: true,
             everything: false,
             windows_start: false,
-            start_at: StartAt::Pill,
+            start_at: StartAt::Middle,
             start_size: StartSize::Normal,
             pinned: true,
             recent: true,
@@ -1314,6 +1393,7 @@ impl Default for Ai {
             t3: true,
             claude: true,
             codex: true,
+            chats: true,
             ask_claude: false,
             ask_codex: false,
             orca: false,
@@ -1418,6 +1498,23 @@ impl Config {
         self.quick.tiles.retain(|t| seen.insert(*t));
         if let Some(pins) = &mut self.bar.start_pins {
             pins.repair();
+            let mut seen = std::collections::HashSet::new();
+            for sizes in [&mut self.bar.start_large, &mut self.bar.start_medium] {
+                sizes.retain(|tile| {
+                    seen.insert(tile.clone())
+                        && match tile {
+                            StartTile::App(id) => pins.contains(id),
+                            StartTile::Folder(id) => pins.folder(*id).is_some(),
+                        }
+                });
+            }
+            seen.clear();
+            let tiles = pins.tiles(None).unwrap_or_default();
+            self.bar.start_rows.retain(|r| tiles.contains(&r.tile) && seen.insert(r.tile.clone()));
+        }
+        // Old configurations attached Start to the greeting, which is now transient.
+        if self.search.start_at == StartAt::Pill {
+            self.search.start_at = StartAt::Middle;
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         for part in [&mut self.look.shadows, &mut self.look.corners] {
@@ -1798,6 +1895,21 @@ mod tests {
         // One value of a newer version does not lose the others.
         assert!(Config::parse("[bar]\nedge = 'top'\n[bar.screens.tv]\nhide = 'later'").bar.edge == Edge::Top);
     }
+    #[test]
+    fn the_dock_grip_and_the_slider_share_their_limits_and_steps() {
+        for size in (70..=150).step_by(5) {
+            let size = size as f32;
+            assert_eq!(General::size_at(General::size_fraction(size)), size);
+            assert_eq!(General::dragged_size(size, 500.0, 24.0), General::SIZE_MAX);
+            assert_eq!(General::dragged_size(size, -500.0, 24.0), General::SIZE_MIN);
+        }
+        assert_eq!(General::dragged_size(114.0, 0.0, 24.0), 114.0);
+        assert_eq!(General::dragged_size(150.0, -18.0, 19.0), General::SIZE_MIN);
+        assert!(General::dragged_size(100.0, -20.0, 24.0) < 100.0 && General::dragged_size(100.0, 20.0, 24.0) > 100.0);
+        let old = Config::parse("[general]\nsize = \"large\"");
+        assert!(old.pill.island && old.general.size == 114.0);
+    }
+
     #[test]
     fn a_size_with_a_name_is_understood() {
         for (raw, is) in

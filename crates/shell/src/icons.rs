@@ -18,6 +18,14 @@ pub const FACE: &str = "face:";
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
 
+pub fn round(p: Pixels) -> Pixels {
+    if ROUND.load(Relaxed) {
+        image::round_off(p)
+    } else {
+        p
+    }
+}
+
 /// Slow; runs on a worker thread. `window` is one of the app's, if it has any.
 pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     // Windows cannot look into the pictures that were copied.
@@ -38,7 +46,9 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }
-    let round = |p| if ROUND.load(Relaxed) { image::round_off(p) } else { p };
+    if smooth_core::sites::is_site(key) {
+        return smooth_platform::chrome::cached(key).map(round);
+    }
     let ext = std::path::Path::new(key).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // An icon chosen by the user.
     if key.contains(":\\") && ["png", "jpg", "jpeg", "ico", "webp", "bmp"].contains(&ext.as_str()) {

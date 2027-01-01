@@ -1,7 +1,37 @@
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
-<h1 align="center">Smooth</h1>
-<p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
-<p align="center"><a href="https://github.com/fursonek/smooth/releases/latest">Download</a> · <a href="https://discord.gg/ypYdthMUR6">Discord</a> · <a href="CHANGELOG.md">What is new</a></p>
+<h1 align="center">Smooth Island</h1>
+<p align="center">A Windows 11 fork of <a href="https://github.com/fursonek/smooth/tree/v0.7.1">Smooth 0.7.1</a> by fursonek.</p>
+<p align="center"><a href="#build-smooth-island">Build Smooth Island</a> · <a href="docs/ISLAND.ru.md">Инструкция на русском</a> · <a href="https://github.com/fursonek/smooth">Original project</a></p>
+
+## What changed in this fork
+
+This is an independent fork based on the original project's rendering and motion system.
+
+- **Top island.** Press <kbd>Alt</kbd> + <kbd>Space</kbd> to open Home directly. Press again to close it. Swipe a notification up or to either side to dismiss it.
+- **Start.** Press <kbd>Win</kbd> for the centered launcher. Drop a pin on another icon to make a folder, between icons to reorder, or below the last row to add a row. Drag a corner or right-click to choose 100%, 150% or 175%.
+- **Dock.** Drag or scroll the divider beside Start to resize just the dock from 70% to 150%. With space reserved, new windows use the updated work area.
+- **Chrome.** Drop a detached tab or an HTTP(S) link onto the dock to pin the site and open it in a separate Chrome window.
+- **AI limits.** Open a draft in the desktop app and follow active and recent local chats. Confirm sending in the app.
+- **Memory.** Review an app's usage and confirm before ending it. Unsaved work may be lost.
+
+## Build Smooth Island
+
+Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools on Windows 11. In the root of this checkout, run
+
+```powershell
+cargo build --release --locked -p smooth-shell
+```
+
+Quit any running copy of Smooth. Preview with `target\release\smooth.exe --try` alongside the Windows taskbar,
+or run `target\release\smooth.exe` to use the shell and its shortcuts.
+
+> **Shared settings and updates.** Back up `%LOCALAPPDATA%\Smooth` before switching builds.
+> Both versions use this folder by default. **Update now** installs the original Smooth and replaces this build.
+> Turn off update checks under *Settings → About* to keep using Island.
+
+## About the original Smooth
+
+The overview and screenshots below describe the upstream project. The Island changes above take precedence.
 
 ![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
 
@@ -161,45 +191,10 @@ Replacing a part of the system is only acceptable if it can never leave you with
 - No system file is touched, nothing is injected into other programs, no administrator rights are needed.
 - If all else fails: `smooth --restore`.
 
-## Getting it
+## Upstream releases
 
-Download `smooth.exe` from the [latest release](https://github.com/fursonek/smooth/releases/latest), or `smooth-arm64.exe` for a PC with
-an ARM processor. It is one file:
-
-```
-smooth.exe --try        beside the Windows taskbar, no keys taken
-smooth.exe              the real thing
-smooth.exe --install    copies it to your programs, with a shortcut
-```
-
-The last one is also a button under *Settings → General* while Smooth is not installed.
-
-The file is not signed, so Windows may warn about it the first time. To build it yourself, get [Rust](https://rustup.rs) and the
-Visual Studio C++ build tools, and run `cargo build --release`; the program is then in `target\release`.
-
-**If Microsoft Defender calls it a trojan**, first check that your file is the published one. In PowerShell, this should print the sum
-that the [release page](https://github.com/fursonek/smooth/releases) shows next to the file:
-
-```
-(Get-FileHash .\smooth.exe -Algorithm SHA256).Hash
-```
-
-If it differs, do not run the file. If it is the same, you have the published file, and Microsoft can look at it again: send it as
-a [suspected false alarm](https://www.microsoft.com/wdsi/filesubmission), with the name Defender gave. Names that end in `!ml` come from
-machine learning and not from a known virus, but only Microsoft can take the detection back. Please leave Defender switched on.
-
-From 0.6.0 on, each release also carries a proof that GitHub built it from this source:
-`gh attestation verify smooth.exe -R fursonek/smooth`.
-
-`--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it, with everything it added elsewhere. Settings, to-dos and the rest live in
-`%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand, and a change counts as soon as the file is saved. They are only deleted if you say so.
-*Settings → Privacy* writes the settings into a file for another PC, and reads them from one.
-
-Needs Windows 11, on x64 or ARM64. It is made on build 26300 and used on others.
-
-**Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
-it. Smooth is back within a second or two, with the timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+The [official downloads](https://github.com/fursonek/smooth/releases) are for the original Smooth.
+For this fork, follow [Build Smooth Island](#build-smooth-island).
 
 ## What it costs
 
@@ -226,6 +221,8 @@ else talks to the network only once you switch it on:
 | | |
 |---|---|
 | New versions | nothing about you or your computer, to [GitHub](https://github.com/fursonek/smooth/releases) |
+| Pinned websites | The site receives a request for its favicon over HTTPS. Smooth saves the pinned URL locally. |
+| Desktop chats | When enabled, Smooth reads local chat titles and activity. You can turn this off in AI limits. |
 | Weather, and the air if you ask for it | what you type to find your town, then its coordinates (or those of where you are, to about a kilometre, if you choose that), to [Open-Meteo](https://open-meteo.com) |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |

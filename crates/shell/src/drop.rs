@@ -22,6 +22,8 @@ pub enum Load {
     Programs,
     /// Pictures that are no files yet: browsers hand them over like that, and mail programs.
     Pictures,
+    /// A browser link or a single web address, suitable for a pin.
+    Link,
     Text,
     /// Nothing that can be kept, but it may be on its way to a window.
     Other,
@@ -68,13 +70,16 @@ fn files(d: &IDataObject) -> Vec<String> {
         v
     }
 }
-fn text(d: &IDataObject) -> Option<String> {
+fn read_text(d: &IDataObject, kind: CLIPBOARD_FORMAT, short: bool) -> Option<String> {
     unsafe {
-        let mut m = d.GetData(&format(CF_UNICODETEXT)).ok()?;
-        let s = if m.tymed == TYMED_HGLOBAL.0 as u32 { clipboard::text_in(m.u.hGlobal) } else { None };
+        let mut m = d.GetData(&format(kind)).ok()?;
+        let s = if m.tymed == TYMED_HGLOBAL.0 as u32 && (!short || GlobalSize(m.u.hGlobal) <= 32768) { clipboard::text_in(m.u.hGlobal) } else { None };
         ReleaseStgMedium(&mut m);
         s
     }
+}
+fn text(d: &IDataObject) -> Option<String> {
+    read_text(d, named(CFSTR_INETURLW), true).or_else(|| read_text(d, CF_UNICODETEXT, false))
 }
 /// Everything waits while pictures are read, and nobody drags more than that on purpose.
 const MOST: usize = 64 << 20;
@@ -165,6 +170,8 @@ fn load(d: &IDataObject) -> Load {
         }
     } else if !promised(d).is_empty() {
         Load::Pictures
+    } else if [named(CFSTR_INETURLW), CF_UNICODETEXT].into_iter().any(|kind| has(kind) && read_text(d, kind, true).is_some_and(|s| smooth_core::sites::Page::parse(&s).is_some())) {
+        Load::Link
     } else if has(CF_UNICODETEXT) {
         Load::Text
     } else if has(CF_HDROP) {
@@ -356,8 +363,18 @@ mod tests {
     #[test]
     fn a_link_stays_a_link() {
         let d = dragged(&["Example.url"], false);
-        assert_eq!((load(&d), text(&d).as_deref()), (Load::Text, Some("https://example.com/cat")));
+        assert_eq!((load(&d), text(&d).as_deref()), (Load::Link, Some("https://example.com/cat")));
         assert!(pictures(&d).is_empty());
+    }
+    #[test]
+    fn a_browser_link_uses_its_target_instead_of_the_caption() {
+        unsafe {
+            let d = dragged(&[], false);
+            let bytes = "https://second.example/test\0".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+            put(&d, format(named(CFSTR_INETURLW)), &bytes);
+            assert_eq!(load(&d), Load::Link);
+            assert_eq!(text(&d).as_deref(), Some("https://second.example/test"));
+        }
     }
     #[test]
     fn only_the_pictures_of_a_mail_are_taken() {

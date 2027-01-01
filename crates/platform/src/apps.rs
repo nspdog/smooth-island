@@ -577,7 +577,7 @@ pub fn launch(id: &str, admin: bool) -> bool {
 
 /// Whether files can be handed to it. A game of Steam is a link, and Explorer shows files but opens none itself.
 pub fn opens_files(id: &str) -> bool {
-    !id.starts_with("steam:") && id != EXPLORER
+    !id.starts_with("steam:") && !smooth_core::sites::is_site(id) && id != EXPLORER
 }
 /// Open files with an app. `exe` is what its windows belong to, for an app that Windows has no entry for.
 pub fn open_files(id: &str, exe: &str, files: &[String]) -> bool {

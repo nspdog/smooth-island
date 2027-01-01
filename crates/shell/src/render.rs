@@ -143,7 +143,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
-        "bar" => return Some(vec![]),
+        "bar" | "bar-island" | "bar-alert" => {
+            st.code = None;
+            if name == "bar-island" {
+                quiet(st);
+                st.volume_until = Some(Instant::now() + Duration::from_secs(8));
+            } else if name == "bar-alert" {
+                st.toast = Some(over(st));
+            }
+            return Some(vec![]);
+        }
         "bar-squares" => {
             st.cfg.bar.start_button = StartButton::Squares;
             return Some(vec![]);
@@ -229,6 +238,30 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-tiles" => {
+            use smooth_core::start::Tile;
+            st.cfg.bar.start_medium = vec![Tile::App(st.taskbar_pins[1].clone())];
+            st.cfg.bar.start_large = vec![Tile::App(st.taskbar_pins[2].clone())];
+            What::Start
+        }
+        "start-rows" | "start-rows-open" => {
+            use smooth_core::start::{RowStart, StartPins, Tile};
+            let ids: Vec<_> = st.apps.iter().map(|app| app.id.clone()).collect();
+            let mut pins = StartPins::from_bar(&ids);
+            let app = |i: usize| Tile::App(ids[i].clone());
+            pins.group(&app(4), &app(3), tr("Apps"));
+            for i in [5, 6, 7] {
+                pins.group(&app(i), &Tile::Folder(1), tr("Apps"));
+            }
+            st.cfg.bar.start_pins = Some(pins);
+            st.cfg.bar.start_medium = vec![app(1)];
+            st.cfg.bar.start_large = vec![Tile::Folder(1)];
+            st.cfg.bar.start_rows = vec![RowStart { tile: app(2), column: 1 }];
+            if name == "start-rows-open" {
+                st.start_folder = Some(1);
+            }
+            What::Start
+        }
         "start-small" => {
             st.cfg.search.start_size = StartSize::Small;
             What::Start
@@ -463,6 +496,29 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Menu(Menu::App("Notes".into()))
         }
         "menu-limits" => What::Menu(Menu::Limits),
+        "widget-ai" | "widget-ai-prompt" | "widget-ai-news" | "widget-ai-no-plans" | "island-ai-news" => {
+            use smooth_core::chats::Chat;
+            let now = os::util::now();
+            let chat = |n: u32, name: &str, phase, ago| Chat { id: format!("01234567-89ab-cdef-0123-{n:012}"), name: name.into(), updated: now - ago, turn: n.to_string(), phase };
+            st.chats = Some(vec![chat(1, "Design review", Phase::Working, 60), chat(2, "Ideas for the weekend", Phase::Done, 900), chat(3, "Notes from the workshop", Phase::Done, 7200)]);
+            if name == "widget-ai-no-plans" {
+                st.accounts.clear();
+            }
+            if name.ends_with("-news") {
+                let note = os::notify::Note { title: "Design review".into(), app: "ChatGPT".into(), body: tr("Finished").into(), ..st.notes[0].clone() };
+                st.chat_notice = Some(crate::chats::Notice { monitor: None, note });
+                st.chats.as_mut()?[0].phase = Phase::Done;
+            }
+            if name == "island-ai-news" {
+                What::Island(Island::Ai)
+            } else {
+                st.field = Some(Field::Prompt);
+                if name == "widget-ai-prompt" {
+                    st.drafts.insert(Field::Prompt, TextBox::new("Help me plan my week"));
+                }
+                What::Widget(Island::Ai)
+            }
+        }
         "menu-engine" => What::Menu(Menu::Engine),
         "search-settings" => {
             (st.cfg.search.engine, st.cfg.search.apps_as) = (Engine::Own, AppsAs::List);
@@ -810,7 +866,8 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
                 let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
-                p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
+                let k = r.w / 26.0;
+                p.fill(rect(r.x + i as f32 * 5.6 * k, r.cy() - h / 2.0, 3.4 * k, h), 1.7 * k, c);
             }
         }
         for (r, t, s) in out.marquee.iter().chain(&out.verse) {
@@ -866,7 +923,8 @@ fn source(st: &State, sh: &Shared, mut ctx: Ctx, w: &What) -> Rect {
     let (edge, screen) = (st.cfg.bar.edge, (ctx.w, ctx.h));
     let s = edge.seat(screen, r);
     let n = if *w == What::Start { 0.0 } else { 2.0 };
-    edge.place(screen, Seat { at: s.at + 5.0 + n * views::bar::SLOT, len: views::bar::SLOT, ..s })
+    let k = views::bar::zoom(st);
+    edge.place(screen, Seat { at: s.at + (5.0 + n * views::bar::SLOT) * k, len: views::bar::SLOT * k, ..s })
 }
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: (f32, f32), scale: f32, scroll: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
@@ -877,7 +935,16 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
         None => {
             let panel = open.map(|w| Panel { what: w.clone(), monitor: ctx.monitor, from: source(st, sh, ctx, w) });
             all = overlay::arrange(st, sh, &mut ctx, panel.as_ref(), None);
-            beside = panel.map(|p| (overlay::place_of(st, sh, ctx, &p, None), p.what));
+            beside = panel.map(|p| {
+                let r = if st.cfg.pill.island && overlay::grows_from(st, &p.what) == Some(Island::Pill) {
+                    // Home replaces any current alert at the top, even with no resting pill.
+                    all.retain(|(i, _)| *i != Island::Pill);
+                    layout::island_rect(st, ctx, views::size(st, sh, ctx, &p.what))
+                } else {
+                    overlay::place_of(st, sh, ctx, &p, None)
+                };
+                (r, p.what)
+            });
             let far = all.iter().map(|a| a.1).chain(beside.iter().map(|b| b.0)).map(|r| edge.seat(screen, r).far()).fold(90.0, f32::max);
             edge.turn((edge.turn(screen).0, far + 40.0))
         }
@@ -908,8 +975,9 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
                 };
                 let sunk = edge.inward(if whole { -layout::sink(st) } else { 0.0 });
                 for (i, r) in &all {
-                    let (r, what) = (r.offset(cut.0 + sunk.0, cut.1 + sunk.1), What::Island(*i));
-                    if !whole || edge.turn((r.w, r.h)).1 > views::bar::PILL_H {
+                    let by = if layout::bar_island(st, *i) { (0.0, 0.0) } else { sunk };
+                    let (r, what) = (r.offset(cut.0 + by.0, cut.1 + by.1), What::Island(*i));
+                    if !whole || layout::bar_island(st, *i) || edge.turn((r.w, r.h)).1 > views::bar::PILL_H * views::bar::zoom(st) {
                         glass(p, st, r, views::radius(st, &what, (r.w, r.h)));
                     }
                     view(p, st, ctx, &what, r, 0.0);

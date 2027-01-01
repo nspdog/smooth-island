@@ -115,18 +115,33 @@ pub fn load(path: &str, max: u32) -> Result<Pixels> {
     unsafe {
         let f = wic()?;
         let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        largest(&f, &d, max, u32::MAX)
+    }
+}
+/// Web icons can be multi-frame ICO files. Skip unusually large images before decoding pixels.
+pub(crate) fn decode_icon(bytes: &[u8]) -> Result<Pixels> {
+    unsafe {
+        let f = wic()?;
+        let s = f.CreateStream()?;
+        s.InitializeFromMemory(bytes)?;
+        let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        largest(&f, &d, 128, 1024)
+    }
+}
+fn largest(f: &IWICImagingFactory, d: &IWICBitmapDecoder, max: u32, limit: u32) -> Result<Pixels> {
+    unsafe {
         // Icon files hold several sizes; take the biggest.
         let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
         for i in 0..d.GetFrameCount()?.min(16) {
             let fr = d.GetFrame(i)?;
             let (mut w, mut h) = (0, 0);
             fr.GetSize(&mut w, &mut h)?;
-            if best.as_ref().is_none_or(|b| w > b.0) {
+            if w.max(h) <= limit && best.as_ref().is_none_or(|b| w > b.0) {
                 best = Some((w, fr));
             }
         }
         let (_, fr) = best.ok_or(Error::from(E_FAIL))?;
-        copy_out(&f, &fr.cast()?, max)
+        copy_out(f, &fr.cast()?, max)
     }
 }
 pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {

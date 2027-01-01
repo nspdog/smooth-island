@@ -286,7 +286,10 @@ a new strip up to five times in a row.
 Windows takes what is maximised along to the new room, but not every time: we have seen it leave all of them where they were, with a gap at the
 edge or under the bar. So once the room has changed, on the way out, too, and by the guard after a crash, whatever has not followed is moved by
 as much as each side of the room has (`layout::follow_room`). Only a window that filled the old room exactly is touched, and none that is full
-screen.
+screen. When the dock alone changes size, Smooth records the bounds of existing maximised windows before asking Explorer for
+the new strip. Once Explorer settles, Smooth leaves them alone unless Windows has fitted one exactly to the new edge. In that
+case it restores its earlier bounds once, after checking the window, process, monitor and other three edges. New windows and
+later maximise requests use the new room. An application can still choose its own bounds.
 
 A bar can lie on one strip of glass from side to side, always or while a window fills the screen. The strip is exactly as high as what is
 reserved, so no line of the desktop shows between it and a maximised window. The islands on it give up glass, shadow and rim of their own
@@ -305,6 +308,21 @@ A window can have an app id of its own. Browsers give the windows of every profi
 dot, and next to it the name, the picture and the command of the profile (`RelaunchCommand` and its siblings among the properties of the
 window). `wins::profile` reads those, and such a window goes to a button of its own. One that is pinned or hidden is kept in `bar.profiles`,
 as nobody can be asked while it has no window. Screen time counts for the browser.
+
+## Pinned Chrome tabs
+
+Drop a detached Chrome tab or an HTTP(S) link between the app icons on an unlocked bar.
+Dragging a link uses OLE. Chrome handles its own tab strip, so Smooth watches for a new Chrome window during a drag.
+Only after a drop on the app strip does a worker ask Windows UI Automation for the value of the browser's address box.
+The detached window stays open with its page intact. A link drop or a click opens a new Chrome window with a normal tab strip.
+The window handle and process id keep that window with its button even after a change of tab, for the current Smooth session.
+Use the preview or *All windows* in the context menu to return to an existing window.
+
+Chrome can shorten the displayed address. For an exact URL, including a hidden scheme or subdomain, drag the link from the
+address bar. The same works when UI Automation is unavailable or the tab is the only one in the original window.
+The host is the button name. The full URL in `bar.sites` uses the same storage protection as the stash, including the portable
+folder exception. Pinning asks the site's host for a favicon over HTTPS, without cookies, redirects or the page path.
+When no usable picture is available, the button shows its initial and accepts a custom icon.
 
 ## Windows that are left out
 
@@ -342,6 +360,35 @@ reaches it), whether the pointer called it back, whether something of it is open
 - To notice windows that come close, Smooth listens to the end of every move, and to changes of place only from the thread of the window in
   front: listened to globally, they are reported for everything that moves, the pointer included. A look every two seconds catches the rest,
   or every 30 seconds while the screen is off or locked.
+
+## The top island and the dock
+
+By default `pill.island` keeps the pill in the saved order and lays it out separately, centred at the top of the monitor.
+The bar reserves its own height plus the distance from the edge. A transient panel or a notification takes no extra space
+from windows. The top island also owns only its glass in the input region. The gap between it and the dock stays with the
+foreground app. The older layout is available by turning off Dynamic Island.
+
+Alt+Space opens Home directly on the monitor under the pointer. The panel unfolds from the top edge and folds back on
+another press. A quick reversal reuses its glass. Volume, brightness, track changes, a screenshot or a notification keep their own deadlines. A horizontal or
+upward swipe remembers the deadline of that presentation on that screen. A later one becomes visible as usual.
+Dragging down still takes a picture or file from the pill. The animations use the same carriers and reduced motion as the dock.
+
+The divider next to Start is a grip. Dragging it away from the screen edge enlarges the dock. The travel towards the edge
+adapts to the available space. The wheel, grip and marked settings sliders share `general.size`, from 70% to 150%.
+This percentage belongs to dock islands only. Monitor DPI sets the scale of all panels and the top island. The dock
+lays out at its new size while the pointer moves. Each view returns its sprites, interactive spots and animations in
+screen DIPs, so the same positions are used for clicks, accessibility and drawing. The edge distance stays fixed.
+Only after release or the last wheel step is the final depth reserved with Explorer.
+
+## Pinned tiles in Start
+
+Win and the Start button use a larger centred panel. The field stays in place during search.
+`core/start.rs` packs the grid in quarter-cell units. Tiles use four, six or seven units per side. The same geometry
+drives painting, hit testing, drag targets and scrolling. A manual row starts at the tile and column saved in
+`bar.start_rows`. Extra rows push the app list down within the scrollable body. The fixed search field and footer stay put.
+Drop on the icon to group or in the gutter to reorder. A brief pause previews the folder. Its sheet opens from the icon
+and scrolls independently once the contents exceed the visible space. A pin keeps its size when moved into a folder.
+The lower outer corner and context menu share the same size choices. Earlier `bar.start_large` entries now use 175%.
 
 ## Rows
 
@@ -489,6 +536,19 @@ thirty while they are only on the bar, and not when a file has newer ones. `plat
 live in a job that ends them with everything they started. Neither the keys they sign in with nor the addresses they call are any business of Smooth: a service that has no such
 command, or whose terms do not allow another program to start it, is left out.
 
+With the Codex source and **ChatGPT chats** enabled in **AI limits**, the island also reads local desktop chat metadata.
+`platform/chats.rs` opens `state_5.sqlite` and `thread_history_1.sqlite` under `CODEX_HOME` (normally `~/.codex`) read-only.
+It takes names, identifiers and timestamps for up to 24 recent user threads belonging to the most recently active local account,
+and the status of each last turn. The panel puts running threads first, followed by four recent ones.
+Thread names come from `name` only. A missing name stays generic because the `title` column may contain the first prompt.
+This view depends on the local schema and cannot show chats stored only online.
+
+Enter in the field opens a draft via `codex://threads/new?prompt=…`, targeted to the installed Windows package.
+The user reviews and sends it there. Smooth keeps the draft in memory until the app accepts the link.
+The folder watcher follows database and journal writes. During active work and while the panel is open there is a second check every four seconds.
+A completed turn gives native notifications two seconds to arrive before the island generates a fallback.
+A hidden or upright bar uses the ordinary notification surface. Both open local threads with `codex://threads/<id>`.
+
 The agents of T3 Code come from its database, `userdata/statev2.sqlite`. It is opened read-only and only for the length of one query (3 ms on a
 database of 1.2 GB), because T3 Code replaces the file when it tidies up, and only after its write-ahead log has changed. The query asks for
 titles and states, never for messages. `core/agents.rs` decides what they mean, by the rules T3 Code applies itself. A database this does not
@@ -565,7 +625,7 @@ The list of programs in a panel comes from one answer of Windows about all proce
 `core/stats.rs` counts each to the app it works for, going from parent to parent. A window of its own makes it an app, and so does being started by the
 desktop, by a service or by Smooth. The number of a process that ended is given to a new one, so a parent has to be older than its child.
 
-A click on one of them offers to end it, after a question. By then the list may be old, so a process is ended only if its number still belongs to the one
+The end button on each row in the memory, CPU and GPU lists opens the same confirmation as the context menu. By then the list may be old, so a process is ended only if its number still belongs to the one
 that was started at that moment, and never if Windows cannot go on without it. Neither the desktop nor Smooth can be ended there, nor what belongs to
 Windows, unless it has a window.
 
@@ -610,6 +670,7 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 | `todos.json`, `events.json`, `stash.json`, `screen.json` | your data; `stash.json` is sealed |
 | `habits.json` | what was chosen in the search for which letters: the last 400, only apps, tools and pages of the settings |
 | `stash` | the pictures that were copied |
+| `sites` | cached icons for pinned Chrome pages |
 | `taskbar.txt` | there only while the taskbar is hidden |
 | `timer.json` | there only during an update: the timer that was running |
 | `update.json` | which version ran last, and which one you have been told about |

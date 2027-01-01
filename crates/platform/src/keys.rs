@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
+    Island,
     /// The Windows key on its own.
     Win,
     /// Win+1…9, counted from 0; with Shift: a new window.
@@ -48,6 +49,7 @@ pub enum Key {
 /// Handle standalone Win while leaving Win combinations to Windows.
 pub static WIN_ONLY: AtomicBool = AtomicBool::new(false);
 pub static WIN: AtomicBool = AtomicBool::new(false);
+pub static ISLAND: AtomicBool = AtomicBool::new(false);
 /// Win alone and Ctrl+Esc open the Start menu of Windows, so they are left to it.
 pub static THEIR_START: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
@@ -138,6 +140,7 @@ struct Verdict {
     key: Option<Key>,
 }
 struct On {
+    island: bool,
     win_only: bool,
     win: bool,
     their_start: bool,
@@ -204,6 +207,7 @@ impl Machine {
             }
         }
         if !h.ctrl {
+            self.down[VK_CONTROL.0 as usize] = false;
             self.down[VK_LCONTROL.0 as usize] = false;
             self.down[VK_RCONTROL.0 as usize] = false;
         }
@@ -304,6 +308,24 @@ impl Machine {
             if let Some(k) = k {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
+        }
+        // Leave AltGr, IME chords, the switcher and a Space held before Alt alone.
+        if v == VK_SPACE && down && was && self.eaten[VK_SPACE.0 as usize] {
+            return Verdict { swallow: true, ..out };
+        }
+        if v == VK_SPACE
+            && down
+            && !was
+            && on.island
+            && !on.locked
+            && !on.switching
+            && self.alt
+            && !self.win
+            && !self.shift
+            && ![VK_CONTROL, VK_LCONTROL, VK_RCONTROL].iter().any(|k| self.down[k.0 as usize])
+        {
+            self.alt_kept = true;
+            return Verdict { swallow: true, mask: false, key: Some(Key::Island) };
         }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {
             self.alt_left |= on.locked;
@@ -509,6 +531,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
                 let mut on = On {
+                    island: ISLAND.load(Relaxed),
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
                     their_start: THEIR_START.load(Relaxed),
@@ -538,6 +561,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 }
                 let h = Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) };
+                // Ctrl (including AltGr) or Win may have gone down before this hook was installed.
+                on.island &= !h.ctrl && !h.win;
                 let language = LANGUAGE.load(Relaxed);
                 if language > 0 && may_change_language(vk, down, h, language > 1) {
                     STATE.with_borrow(|(_, post)| post.iter().for_each(|p| p(Key::Language)));
@@ -554,7 +579,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let other_mod = h.ctrl || h.alt || h.shift || m.alt || m.shift || m.down[VK_LCONTROL.0 as usize] || m.down[VK_RCONTROL.0 as usize];
                     should_probe_deaf(vk, down, m.win, other_mod, &on, REFUSED.load(Relaxed))
                 });
-                on.locked = (v == VK_TAB && on.alt_tab || on.above_tab) && down && !on.switching && crate::wins::front_is_locked();
+                on.locked = (v == VK_TAB && on.alt_tab || on.above_tab || v == VK_SPACE && on.island && h.alt) && down && !on.switching && crate::wins::front_is_locked();
                 // Tried out before it matters: once Windows has seen Win it is too late.
                 on.deaf = probe && !mask_key();
                 let v = STATE.with_borrow_mut(|(m, _)| m.step(vk, down, &on, k.time, injected));
@@ -625,8 +650,57 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On =
-        On { win_only: false, win: true, their_start: false, alt_tab: true, volume: true, clips: true, search: true, notes: true, switching: false, above_tab: false, deaf: false, locked: false };
+    const ALL: On = On {
+        island: true,
+        win_only: false,
+        win: true,
+        their_start: false,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        search: true,
+        notes: true,
+        switching: false,
+        above_tab: false,
+        deaf: false,
+        locked: false,
+    };
+    #[test]
+    fn island_is_one_press_and_respects_other_modifiers() {
+        let (alt, space) = (VK_LMENU.0, VK_SPACE.0);
+        let seq = [(alt, true), (space, true), (space, true), (alt, false), (space, true), (space, false)];
+        let out = run(&mut Machine::default(), &ALL, &seq);
+        assert_eq!(out.iter().filter_map(|v| v.key).collect::<Vec<_>>(), [Key::Island]);
+        assert!(out[1].swallow && out[2].swallow && out[3].mask && out[4].swallow && out[5].swallow);
+        for on in [On { island: false, ..ALL }, On { locked: true, ..ALL }] {
+            assert!(run(&mut Machine::default(), &on, &seq).iter().all(|v| *v == Verdict::default()));
+        }
+        for modifier in [VK_LCONTROL, VK_RCONTROL, VK_CONTROL, VK_RSHIFT, VK_LWIN] {
+            let combo = [(modifier.0, true), (VK_RMENU.0, true), (space, true), (space, false), (VK_RMENU.0, false), (modifier.0, false)];
+            assert!(run(&mut Machine::default(), &ALL, &combo).iter().all(|v| *v == Verdict::default()), "{modifier:?}");
+        }
+    }
+    #[test]
+    fn island_toggles_for_each_space_press_and_masks_alt_release_only_once() {
+        let space = VK_SPACE.0;
+        for alt in [VK_LMENU.0, VK_RMENU.0, VK_MENU.0] {
+            let seq = [(alt, true), (space, true), (space, false), (space, true), (space, true), (space, false), (alt, false), (alt, true), (alt, false)];
+            let out = run(&mut Machine::default(), &ALL, &seq);
+            assert_eq!(out.iter().filter_map(|v| v.key).collect::<Vec<_>>(), [Key::Island, Key::Island]);
+            assert!(out[1..6].iter().all(|v| v.swallow));
+            assert_eq!(out[6], Verdict { mask: true, ..Verdict::default() });
+            assert_eq!(out[8], Verdict::default());
+        }
+    }
+    #[test]
+    fn island_leaves_repeated_space_to_its_original_owner() {
+        let space = VK_SPACE.0;
+        let seq = [(space, true), (ALT, true), (space, true), (space, false), (ALT, false)];
+        assert!(run(&mut Machine::default(), &ALL, &seq).iter().all(|v| *v == Verdict::default()));
+        let switcher = On { switching: true, ..ALL };
+        let out = run(&mut Machine::default(), &switcher, &[(ALT, true), (space, true), (space, false), (ALT, false)]);
+        assert_eq!(out.iter().filter_map(|v| v.key).collect::<Vec<_>>(), [Key::SwitchKey(space), Key::SwitchDone]);
+    }
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }

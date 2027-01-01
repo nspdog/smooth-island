@@ -48,12 +48,20 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
     let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false });
     let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true });
     let says = |glyph, label| Some(Item { glyph, label, act: Act::None, bad: false });
+    let sizes = |tile: Tile| {
+        smooth_core::start::Size::ALL.map(|size| {
+            let mark = if st.cfg.bar.pin_size(&tile) == size { g::CHECK } else { NONE };
+            let label = format!("{}  {}", tr("Size"), smooth_core::i18n::percent(size.percent()));
+            i(mark, &label, Act::SizeTile(tile.clone(), size))
+        })
+    };
     match m {
         Menu::App(id) => {
             let t = st.tasks.iter().find(|t| t.id == *id);
             let windows = st.windows_on(id, ctx.monitor).len();
             let open = windows > 0;
             let game = id.starts_with("steam:");
+            let site = smooth_core::sites::is_site(id);
             let mut v = vec![];
             // Above the rest, as on the taskbar of Windows. The other lines need about 400 pixels.
             let most = (((ctx.h - 480.0) / ROW) as usize).clamp(3, 12);
@@ -71,16 +79,16 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             } else if !open {
                 v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
             }
-            if st.in_tray {
+            if st.in_tray && !site {
                 let (k, on) = (id.clone(), st.cfg.bar.by_tray.contains(id));
                 let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| if on { c.bar.by_tray.retain(|x| *x != k) } else { c.bar.by_tray.push(k.clone()) }));
                 v.push(i(if on { g::CHECK } else { NONE }, tr("Open by its tray icon"), act));
             }
-            if !game {
+            if !game && !site {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }
             v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
-            if windows > 1 {
+            if windows > 1 || site && open {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
             }
@@ -94,7 +102,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             if open {
                 v.push(None);
                 // Explorer is also the desktop.
-                if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+                if !site && !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
                 }
                 // Last, where Windows has it.
@@ -115,6 +123,10 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             let start = st.start_pins();
+            let app = Tile::App(id.clone());
+            if start.tiles(st.start_folder).is_some_and(|pins| pins.contains(&app)) {
+                v.extend(sizes(app));
+            }
             if let Some(f) = st.start_folder().filter(|f| f.apps.contains(id)) {
                 v.push(i(g::BACK, tr("Move out of folder"), Act::MoveOut(f.id, id.clone())));
             } else if let Some(next) = start.neighbour(id) {
@@ -136,7 +148,11 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::Letters => vec![],
         Menu::StartFolder(id) => {
-            vec![i(g::FOLDER, tr("Open folder"), Act::StartTile(smooth_core::start::Tile::Folder(*id))), i(g::EDIT, tr("Rename"), Act::EditFolder(*id)), i(g::APPS, tr("Ungroup"), Act::Ungroup(*id))]
+            let tile = Tile::Folder(*id);
+            let mut v = vec![i(g::FOLDER, tr("Open folder"), Act::StartTile(tile.clone())), i(g::EDIT, tr("Rename"), Act::EditFolder(*id))];
+            v.extend(sizes(tile));
+            v.push(i(g::APPS, tr("Ungroup"), Act::Ungroup(*id)));
+            v
         }
         Menu::Uninstall(id) => {
             // The question comes first, right under the pointer, so a second click hits nothing.
@@ -267,9 +283,9 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::AtRest => {
-            let now = st.cfg.pill.at_rest;
+            let now = super::settings::idle_choice(st);
             let line = |(which, label): (AtRest, &str)| i(if now == which { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c| c.pill.at_rest = which)));
-            super::settings::at_rest().map(line).into()
+            super::settings::at_rest().into_iter().filter(|(v, _)| !st.cfg.pill.island || *v != AtRest::Nothing).map(line).collect()
         }
         Menu::Desktops => {
             let desks = &st.desks;
@@ -382,7 +398,7 @@ const LETTERS: usize = 7;
 
 fn letters(ui: &mut Ui) {
     let mut a = ui.p.area().inset(7.0, 7.0);
-    let all = crate::views::start::letters(ui.st);
+    let all = crate::views::start::letters(ui.st, ui.ctx);
     for row in all.chunks(LETTERS) {
         let mut line = a.cut_top(LETTER);
         for (l, _) in row {
@@ -424,7 +440,7 @@ fn row_height(ctx: Ctx, items: &[Option<Item>]) -> f32 {
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     if *m == Menu::Letters {
-        let n = crate::views::start::letters(st).len().max(1);
+        let n = crate::views::start::letters(st, ctx).len().max(1);
         return (n.min(LETTERS) as f32 * LETTER + 14.0, n.div_ceil(LETTERS) as f32 * LETTER + 14.0);
     }
     let v = items(st, ctx, m);
@@ -492,6 +508,21 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn site_menu_closes_its_windows_but_never_ends_the_shared_browser() {
+        let mut st = crate::ui::tests::state();
+        let id = smooth_core::sites::Page::parse("https://example.org").unwrap().id();
+        st.tasks.push(smooth_core::tasks::Task { id: id.clone(), windows: vec![42], pinned: true });
+        st.owner.insert(42, id.clone());
+        st.wins.push(smooth_platform::wins::Win { hwnd: 42, title: "Test".into(), aumid: "Chrome".into(), exe: "chrome.exe".into(), pid: 1, minimized: false, monitor: 0 });
+        let menu = items(&st, crate::ui::tests::screen(1080.0), &Menu::App(id));
+        let actions = || menu.iter().flatten().map(|item| &item.act);
+        assert!(actions().any(|a| matches!(a, Act::NewWindow(_))));
+        assert!(actions().any(|a| matches!(a, Act::Unpin(_))));
+        assert!(actions().any(|a| matches!(a, Act::Windows(_))));
+        assert!(actions().any(|a| matches!(a, Act::CloseApp(_))));
+        assert!(!actions().any(|a| matches!(a, Act::EndTask(_) | Act::Admin(_))));
+    }
     #[test]
     fn the_typeface_in_use_comes_first_and_only_once() {
         let mut st = crate::ui::tests::state();

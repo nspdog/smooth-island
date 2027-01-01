@@ -48,13 +48,17 @@ fn weeks(st: &State) -> usize {
 struct Parts {
     media: bool,
     timer: bool,
+    /// Open the full calendar from the date instead of clipping the week.
+    date_only: bool,
+    /// On the smallest displays the month title is already a way back.
+    heading: bool,
     /// How tall the list under the tabs is.
     list: Option<f32>,
     events: usize,
 }
 impl Parts {
     fn height(&self, st: &State, weeks: usize) -> f32 {
-        let mut y = PAD + 50.0 + 12.0;
+        let mut y = PAD + if self.heading { 62.0 } else { 0.0 };
         if self.media {
             y += 116.0 + 10.0;
         }
@@ -65,7 +69,9 @@ impl Parts {
             // A single list needs no switch above it.
             y += if tabs(st).len() > 1 { 36.0 + 10.0 } else { 0.0 } + list + 10.0;
         }
-        if st.cfg.home.calendar {
+        if self.date_only {
+            y += PAD - 10.0;
+        } else if st.cfg.home.calendar {
             y += 34.0 + 22.0 + weeks as f32 * 40.0 + 8.0 + self.events as f32 * EVENT + 8.0 + 40.0 + PAD - 4.0;
         }
         y
@@ -74,8 +80,13 @@ impl Parts {
 /// The field for a new event is at the very end. To keep it in reach on a low screen the day shows fewer events and the
 /// list gets shorter. What is above the calendar leaves only for the whole month, and is back when that is closed.
 fn parts(st: &State, ctx: Ctx) -> Parts {
-    let (h, room) = (&st.cfg.home, crate::layout::room(st, ctx));
-    let mut p = Parts { media: h.media && st.track.is_some(), timer: h.timer, list: tab(st).map(|_| SHORT), events: 1 };
+    let (h, mut room) = (&st.cfg.home, crate::layout::room(st, ctx));
+    let island = st.cfg.pill.island && !st.cfg.bar.edge.upright();
+    if island {
+        // A fixed allowance also keeps the open panel still while dragging the dock.
+        room = ctx.h - crate::layout::max_strip(st) - 16.0;
+    }
+    let mut p = Parts { media: h.media && st.track.is_some(), timer: h.timer, date_only: false, heading: true, list: tab(st).map(|_| SHORT), events: 1 };
     if h.calendar && st.month {
         // As for the longest month, so that nothing comes and goes from one to the next.
         let leaving: [fn(&mut Parts); 3] = [|p| p.list = None, |p| p.timer = false, |p| p.media = false];
@@ -84,13 +95,19 @@ fn parts(st: &State, ctx: Ctx) -> Parts {
                 leave(&mut p);
             }
         }
+        p.heading = !island || p.height(st, 6) <= room;
+    } else if h.calendar && island && p.height(st, 1) > room {
+        p.date_only = true;
     }
     let weeks = weeks(st);
     let more = ((room - p.height(st, weeks)) / EVENT).max(0.0) as usize;
     p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(1);
     let most = SHORT + room - p.height(st, weeks);
     // A longer list leaves the bar free, and a little air above the panel.
-    let roomy = needs(st).min(LIST_MOST).min(most - crate::layout::strip(st) - 16.0);
+    let roomy = needs(st).min(LIST_MOST).min(if island { most } else { most - crate::layout::max_strip(st) - 16.0 });
+    // A narrower work-area reservation can leave a few extra pixels. Only grow
+    // the list when there is room for at least half another row.
+    let roomy = if roomy < LIST + 0.5 * row_height(Tab::Notes) { roomy.min(LIST) } else { roomy };
     p.list = p.list.map(|_| most.min(LIST).max(roomy).max(SHORT));
     p
 }
@@ -133,6 +150,10 @@ pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let parts = parts(st, ui.ctx);
     let mut a = ui.p.area().inset(PAD, PAD);
+    if !parts.heading {
+        calendar(ui, a, parts.events, None);
+        return;
+    }
     let mut head = a.cut_top(50.0);
     a.cut_top(12.0);
     let set = head.cut_right(36.0);
@@ -153,7 +174,13 @@ pub fn draw(ui: &mut Ui) {
     if let Some(d) = st.second(st.today()) {
         date += &format!(" · {}", d.full);
     }
-    ui.text(&date, rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
+    let mut line = rect(head.x, head.y + 28.0, head.w, 18.0);
+    if parts.date_only {
+        line.w = line.w.min(ui.p.measure(&date, 12.5, 400) + 22.0);
+        ui.spot(line.inset(-4.0, -4.0), tr("Whole month"), 9.0, Act::Month).role = Role::Toggle(false);
+        ui.p.icon(g::DOWN, line.cut_right(18.0), 10.0, c.dim);
+    }
+    ui.text(&date, line, 12.5, 400, c.dim);
 
     if parts.media {
         media(ui, a.cut_top(116.0));
@@ -208,7 +235,7 @@ pub fn draw(ui: &mut Ui) {
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
-    if st.cfg.home.calendar {
+    if st.cfg.home.calendar && !parts.date_only {
         calendar(ui, a, parts.events, None);
     }
 }
@@ -218,7 +245,7 @@ pub fn draw(ui: &mut Ui) {
 const WEEKS: usize = 6;
 fn month_events(st: &State, ctx: Ctx) -> (usize, f32) {
     let rest = PAD + 34.0 + 22.0 + WEEKS as f32 * 40.0 + 8.0 + 8.0 + 40.0 + PAD - 4.0;
-    let most = ((crate::layout::room(st, ctx) - rest) / EVENT).max(1.0) as usize;
+    let most = ((crate::layout::calendar_room(st, ctx) - rest) / EVENT).max(1.0) as usize;
     let n = st.agenda(st.day).len().clamp(1, EVENTS).min(most);
     (n, rest + n as f32 * EVENT)
 }
@@ -829,6 +856,29 @@ mod tests {
             source: Some(0),
             sources: 1,
         });
+        // A compact Home still opens the month, has a way back, and leaves
+        // the entire dock usable without changing the size of the type.
+        let was = st.cfg.pill.island;
+        st.cfg.pill.island = true;
+        for h in [540.0, 617.0, 620.0, 720.0, 768.0] {
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let ctx = screen(h);
+                for month in [false, true] {
+                    st.month = month;
+                    let actual = size(&st, ctx);
+                    assert!(actual.1 <= h - crate::layout::max_strip(&st) - 16.0, "{actual:?} at {h}");
+                    let out = easel.draw(&st, ctx, actual, draw);
+                    assert!(out.spots.iter().any(|s| matches!(s.act, Act::Month) && s.r.bottom() <= actual.1));
+                    if month {
+                        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Field(Field::Agenda)) && s.r.bottom() <= actual.1));
+                    } else {
+                        assert!(parts(&st, ctx).media && parts(&st, ctx).list.is_some());
+                    }
+                }
+            }
+        }
+        st.cfg.pill.island = was;
         // 1080 lines at 100, 125, 150, 175 and 200 %, and a small laptop.
         for h in [1080.0, 864.0, 768.0, 720.0, 617.0, 540.0] {
             for (month, floating, edge) in [false, true].into_iter().flat_map(|m| [(m, false, Edge::Bottom), (m, true, Edge::Bottom), (m, false, Edge::Left)]) {
