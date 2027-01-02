@@ -3,10 +3,8 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/nspdog/smooth-island/releases/download/island-0.7.1-grid/Smooth-Island-0.7.1-grid-win64.zip">Скачать для Windows 11 x64</a></strong>
-  &nbsp;·&nbsp; <a href="docs/ISLAND.ru.md">Инструкция</a>
-  &nbsp;·&nbsp; <a href="https://t.me/nspdev">Telegram</a>
-  &nbsp;·&nbsp; <a href="docs/ISLAND.en.md">English</a>
+  <strong><a href="https://github.com/nspdog/smooth-island/releases/download/island-0.7.1-grid/Smooth-Island-0.7.1-grid-win64.zip">Скачать для Windows 11 x64</a></strong><br>
+  <a href="docs/ISLAND.ru.md">Инструкция</a> · <a href="https://t.me/nspdev">Telegram</a> · <a href="docs/ISLAND.en.md">English</a>
 </p>
 
 Поставил [Smooth](https://github.com/fursonek/smooth) ради дока, а больше всего мне зашла панель с плеером, таймером и задачами.
@@ -38,12 +36,13 @@
 > Сборка без цифровой подписи. Кнопка «Обновить сейчас» установит оригинальный Smooth поверх Island.
 > Новые версии форка я выкладываю [в релизах](https://github.com/nspdog/smooth-island/releases).
 
-[Сборка из исходников](docs/ISLAND.ru.md#сборка-из-исходников) · [Какие данные использует Smooth](docs/ISLAND.en.md#privacy) · [Как всё устроено](docs/DESIGN.md)
+[Как собрать](docs/ISLAND.ru.md#сборка-из-исходников) · [Приватность](docs/ISLAND.en.md#privacy) · [Архитектура](docs/DESIGN.md)
 
 ---
 
 <a href="https://t.me/nspdev"><img align="right" width="106" src="docs/images/nspdev.svg" alt="nspdev. в Telegram"></a>
 
-Форк [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) от [fursonek](https://github.com/fursonek). [Мой канал в Telegram](https://t.me/nspdev)
+Форк [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) от [fursonek](https://github.com/fursonek).<br>
+[Мой канал в Telegram](https://t.me/nspdev)
 
 [GPL-3.0](LICENSE) · `motion`, `shapes` и `compose` — MIT или Apache-2.0. Данные о погоде — [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
