@@ -1,27 +1,58 @@
-# Smooth Island
+# Smooth Island for Windows 11
 
-[Download for Windows 11 x64](https://github.com/nspdog/smooth-island/releases/latest) · [Telegram](https://t.me/nspdev) · [Русский](../README.md)
+[Overview](../README.md) · [Releases](https://github.com/nspdog/smooth-island/releases) · [Telegram](https://t.me/nspdev) · [Russian guide](ISLAND.ru.md)
 
-Smooth Island is my fork of [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) by fursonek.
-I wanted to keep the music player and timer close at hand without the greeting taking up space in my dock.
-Press <kbd>Alt</kbd> + <kbd>Space</kbd> to bring the panel down from the top of the screen.
+Smooth Island is a fork of [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) by [fursonek](https://github.com/fursonek).
 
-![Smooth Island with the player and dock](images/island.webp)
+## First run
 
-Close Smooth if it’s already running. Back up `%LOCALAPPDATA%\Smooth` before switching builds.
-Extract the Windows x64 zip and run `smooth.exe`. To try it alongside the Windows taskbar first, run `.\smooth.exe --try` in PowerShell.
-The build is unsigned. **Update now** installs the original Smooth over Island. Get Island updates from [this fork’s releases](https://github.com/nspdog/smooth-island/releases).
+1. Close Smooth and back up `%LOCALAPPDATA%\Smooth`. The two builds share settings.
+2. Extract the `-win64.zip` file from the [latest release](https://github.com/nspdog/smooth-island/releases/latest).
+3. Run `smooth.exe` to replace the taskbar, or run `.\smooth.exe --try` in PowerShell to preview the dock alongside it.
 
-## What changed in this fork
+Run `.\smooth.exe --quit` to exit. If the Windows taskbar stays hidden after you exit, run `.\smooth.exe --restore`.
 
-Island keeps Smooth’s renderer and animations. Here’s what works differently.
+> Island builds are unsigned. **Update now** installs upstream Smooth over Island. Use [Releases](https://github.com/nspdog/smooth-island/releases) for Island updates.
 
-- **Top island.** Press <kbd>Alt</kbd> + <kbd>Space</kbd> to open Home directly. Press again to close it. Swipe a notification up or to either side to dismiss it.
-- **Start.** Press <kbd>Win</kbd> for the centered launcher. Drop a pin in any empty slot, including the far end of the first row. Gaps stay where you left them. Drop onto an icon to create a folder, between icons to reorder, or below the last row to add a row. Drag a corner or right-click to choose 100%, 150% or 175%.
-- **Dock.** Drag or scroll the divider beside Start to resize just the dock from 70% to 150%. With space reserved, new windows use the updated work area.
-- **Chrome.** Drop a detached tab or an HTTP(S) link onto the dock to pin the site and open it in a separate Chrome window.
-- **AI limits.** Open a draft in the desktop app and follow active and recent local chats. Confirm sending in the app.
-- **Memory.** Review an app's usage and confirm before ending it. Unsaved work may be lost.
+## Dynamic Island
+
+Press <kbd>Alt</kbd> + <kbd>Space</kbd> to open Home on the monitor under the pointer. Press it again to close Home. System events and notifications appear automatically. Swipe up or sideways to dismiss them.
+
+Turn off **Dynamic Island** in Settings to put Home back in the dock and restore the Windows shortcut for the active window’s menu.
+
+## Start menu
+
+Press <kbd>Win</kbd> to open Start in the center of the screen.
+
+- Drop an app or folder in any empty cell, including the last cell in the first row. Gaps persist after a restart. Drop below the last row to add a row.
+- Drop near the edge of a tile to reorder pins. Drag the bottom-right corner or right-click to choose 100%, 150% or 175%. Older 200% tiles switch to 175%.
+- Hover over the center of another app to preview a folder. Drop to create it. Click its name to rename it. Drag an app out to remove it. When one app remains, it replaces the folder.
+
+## Dock and windows
+
+Drag the divider next to Start or scroll over it. The slider in Settings uses the same range, 70% to 150% in 5% steps. Only the dock changes scale.
+
+If the dock reserves space, Windows uses the new edge when placing or maximizing windows. Smooth preserves existing window sizes where possible. Some apps set their own bounds.
+
+## Chrome tabs
+
+Unlock the dock. Drag a tab out of a Chrome window with multiple tabs and release it over the dock when the pin indicator appears. For a single tab, drag the link from the address bar. HTTP and HTTPS links work.
+
+Each click opens a new Chrome window. Use the preview to return to an existing one. The pin survives a restart, but open windows return to the main Chrome group when Smooth restarts.
+
+Smooth requests the favicon from the site over HTTPS without the page path or cookies. If no icon is available, the pin shows the first letter of the site name.
+
+## AI limits
+
+Enable Codex and ChatGPT chats in the widget settings. Enter a prompt and press <kbd>Enter</kbd> to open a draft in Codex. Review and send it there.
+
+The widget checks the last 24 local chats for the current account and shows active chats and up to four recent ones. It reads names and status, without reading message bodies. Web-only chats are unavailable.
+
+Allow Smooth to read Windows notifications to show ChatGPT alerts on the widget. If no alert arrives, Smooth checks local completion status. When the widget is unavailable or the dock is vertical, alerts appear in the usual Smooth notification area.
+
+## End a task
+
+Select **×** beside an app in Memory, CPU or GPU and confirm **End task**. A row can include several related processes. Unsaved work may be lost. A lock marks protected processes.
 
 ## Build Smooth Island
 
